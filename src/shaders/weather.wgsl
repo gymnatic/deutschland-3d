@@ -148,6 +148,59 @@ fn surf_ground(cls: i32, p: vec2<f32>, fp: f32, t: f32) -> Surf {
     return s;
 }
 
+
+fn rect(f: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 { return step(a.x, f.x) * step(f.x, b.x) * step(a.y, f.y) * step(f.y, b.y); }
+/// Fensterlayout je Fassadenstil. Rückgabe: x = Glas, y = Rahmen, z = Gesims/Sohlbank
+fn win_mask(style: i32, shop: i32, cell: vec2<f32>, f: vec2<f32>) -> vec3<f32> {
+    let row = i32(cell.y);
+    if (shop == 1 && row == 1) {
+        let inner = rect(f, vec2<f32>(0.04, 0.0), vec2<f32>(0.96, 0.76));
+        let mu = rect(f, vec2<f32>(0.485, 0.0), vec2<f32>(0.515, 0.76)) + rect(f, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0));
+        let sign_band = rect(f, vec2<f32>(0.04, 0.78), vec2<f32>(0.96, 0.95));
+        let g = inner * (1.0 - clamp(mu, 0.0, 1.0));
+        return vec3<f32>(g, clamp(inner * mu + sign_band, 0.0, 1.0), 0.0);
+    }
+    if (style == 4) { return vec3<f32>(0.0); }
+    if (style == 1) {
+        let outer = rect(f, vec2<f32>(0.27, 0.1), vec2<f32>(0.73, 0.82));
+        let inner = rect(f, vec2<f32>(0.3, 0.13), vec2<f32>(0.7, 0.79));
+        let vm = rect(f, vec2<f32>(0.485, 0.0), vec2<f32>(0.515, 1.0));
+        let hm = rect(f, vec2<f32>(0.0, 0.57), vec2<f32>(1.0, 0.6));
+        let tr = rect(f, vec2<f32>(0.23, 0.82), vec2<f32>(0.77, 0.9)) + rect(f, vec2<f32>(0.23, 0.06), vec2<f32>(0.77, 0.1));
+        let g = inner * (1.0 - vm) * (1.0 - hm);
+        return vec3<f32>(g, clamp(outer - g, 0.0, 1.0), clamp(tr, 0.0, 1.0));
+    }
+    if (style == 2) {
+        let outer = rect(f, vec2<f32>(0.05, 0.25), vec2<f32>(0.95, 0.7));
+        let inner = rect(f, vec2<f32>(0.08, 0.28), vec2<f32>(0.92, 0.67));
+        let vm = rect(f, vec2<f32>(0.32, 0.0), vec2<f32>(0.34, 1.0)) + rect(f, vec2<f32>(0.65, 0.0), vec2<f32>(0.67, 1.0));
+        let g = inner * (1.0 - clamp(vm, 0.0, 1.0));
+        return vec3<f32>(g, clamp(outer - g, 0.0, 1.0), 0.0);
+    }
+    if (style == 3) {
+        let outer = rect(f, vec2<f32>(0.02, 0.04), vec2<f32>(0.98, 0.96));
+        let inner = rect(f, vec2<f32>(0.04, 0.06), vec2<f32>(0.96, 0.94));
+        let vm = rect(f, vec2<f32>(0.488, 0.0), vec2<f32>(0.512, 1.0));
+        let hm = rect(f, vec2<f32>(0.0, 0.485), vec2<f32>(1.0, 0.515));
+        let g = inner * (1.0 - vm) * (1.0 - hm);
+        return vec3<f32>(g, clamp(outer - g, 0.0, 1.0), 0.0);
+    }
+    if (style == 5) {
+        if (fract(cell.x * 0.5) < 0.5 && row >= 1 && row <= 2) {
+            let outer = rect(f, vec2<f32>(0.37, 0.08), vec2<f32>(0.63, 0.94));
+            let inner = rect(f, vec2<f32>(0.4, 0.11), vec2<f32>(0.6, 0.91));
+            return vec3<f32>(inner, clamp(outer - inner, 0.0, 1.0), 0.0);
+        }
+        return vec3<f32>(0.0);
+    }
+    let outer = rect(f, vec2<f32>(0.22, 0.16), vec2<f32>(0.78, 0.74));
+    let inner = rect(f, vec2<f32>(0.25, 0.1875), vec2<f32>(0.75, 0.719));
+    let vm = rect(f, vec2<f32>(0.485, 0.0), vec2<f32>(0.515, 1.0));
+    let g = inner * (1.0 - vm);
+    let tr = rect(f, vec2<f32>(0.2, 0.12), vec2<f32>(0.8, 0.16));
+    return vec3<f32>(g, clamp(outer - g, 0.0, 1.0), tr);
+}
+
 fn surf_facade(cls: i32, pm: vec2<f32>, fp: f32, seed: f32, base: vec3<f32>) -> Surf {
     var s: Surf;
     s.col = vec3<f32>(1.0); s.mixw = 0.0; s.mixc = vec3<f32>(0.0); s.rough = 0.88; s.metal = 0.0; s.h = 0.0; s.bump = 1.0;
@@ -269,9 +322,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     } else if (kind == 1) {
         let pm = vec2<f32>(in.uv.x * 3.6, in.uv.y * 3.2);
         let f = fract(in.uv);
-        inwin = step(0.25, f.x) * step(f.x, 0.75) * step(0.1875, f.y) * step(f.y, 0.719);
-        s = surf_facade(acls, pm, fp, seed, col);
-        if (inwin > 0.5) { s.rough = 0.07; s.col = vec3<f32>(1.0); s.mixw = 0.0; s.h = 0.0; s.bump = 0.0; s.metal = 0.0; }
+        let fmat = acls & 3;
+        let fstyle = (acls >> 2) & 7;
+        let fshop = (acls >> 5) & 1;
+        let wm = win_mask(fstyle, fshop, floor(in.uv), f);
+        inwin = wm.x;
+        s = surf_facade(fmat, pm, fp, seed, col);
+        if (inwin > 0.5) { s.rough = 0.07; s.col = vec3<f32>(1.0); s.mixw = 0.0; s.h = -0.03 * lw(fp, 3.0); s.bump = 1.0; s.metal = 0.0; }
+        else if (wm.y > 0.5) {
+            s.mixw = 1.0; s.mixc = select(vec3<f32>(0.78, 0.77, 0.74), vec3<f32>(0.07, 0.075, 0.085), fstyle == 3 || fshop == 1); s.rough = 0.5; s.h = 0.012 * lw(fp, 3.0); s.bump = 1.0;
+        } else if (wm.z > 0.5) { s.col = s.col * 1.14; s.h = 0.02 * lw(fp, 3.0); s.bump = 1.0; }
         have = true;
     } else if (kind == 2) {
         s = surf_prop(acls, wp, n, fp, seed); have = true;

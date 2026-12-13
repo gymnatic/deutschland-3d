@@ -31,6 +31,10 @@ pub struct Building {
     pub part: bool,
     pub own: bool,
     pub major: bool,
+    #[serde(default)] pub start: Option<f32>,
+    #[serde(default)] pub material: String,
+    #[serde(default)] pub hist: String,
+    #[serde(default)] pub shop: bool,
 }
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
 pub struct Road {
@@ -47,6 +51,7 @@ pub struct Road {
     #[serde(default)] pub park_l: Option<String>,
     #[serde(default)] pub park_r: Option<String>,
     #[serde(default)] pub lit_no: bool,
+    #[serde(default)] pub tunnel: bool,
 }
 /// Straßenmöbel & Kleinteile (Punktobjekte)
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
@@ -79,6 +84,7 @@ pub struct Poi {
     pub name: String,
     pub kind: String,
     pub major: bool,
+    #[serde(default)] pub seating: Option<bool>,
 }
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
 pub struct TileData {
@@ -169,6 +175,8 @@ node["amenity"~"^(waste_basket|bench|recycling|waste_disposal|bicycle_parking|dr
 node["highway"~"^(bus_stop|street_lamp|traffic_signals|stop|give_way|crossing)$"];
 node["emergency"="fire_hydrant"];node["barrier"~"^(bollard|lift_gate)$"];
 node["man_made"~"^(street_cabinet|flagpole|water_tap)$"];
+node["railway"~"^(level_crossing|crossing)$"];
+way["amenity"="biergarten"];way["leisure"="outdoor_seating"];
 node["name"]["tourism"];node["name"]["historic"];
 node["name"]["amenity"~"^(place_of_worship|townhall|theatre|museum|university|hospital|cinema|library|restaurant|cafe|pub|bar|fast_food|bank|pharmacy|police|fire_station|school|marketplace)$"];
 node["name"]["shop"];node["name"]["railway"~"^(station|halt|tram_stop)$"];
@@ -249,6 +257,8 @@ fn area_kind(el: &Value) -> Option<&'static str> {
         (_, _, "golf_course") => "grass",
         (_, _, "pitch") | (_, _, "stadium") | (_, _, "sports_centre") => "pitch",
         (_, _, "playground") => "play",
+        (_, _, "outdoor_seating") => "terrace",
+        _ if t("amenity") == "biergarten" => "terrace",
         _ if t("amenity") == "parking" => "parking",
         _ => return None,
     })
@@ -256,7 +266,7 @@ fn area_kind(el: &Value) -> Option<&'static str> {
 
 fn furn_of(el: &Value) -> Option<Furn> {
     let t = |k| tag(el, k).unwrap_or("");
-    let kind = match (t("amenity"), t("highway"), t("emergency"), t("barrier"), t("man_made")) {
+    let kind = match (t("amenity"), t("highway"), t("emergency"), t("barrier"), t("man_made"), t("railway")) {
         ("waste_basket", ..) => "waste_basket",
         ("bench", ..) => "bench",
         ("recycling", ..) | ("waste_disposal", ..) => "recycling",
@@ -273,9 +283,10 @@ fn furn_of(el: &Value) -> Option<Furn> {
         (_, "give_way", ..) => "give_way",
         (_, "crossing", ..) => "crossing",
         (_, _, "fire_hydrant", ..) => "hydrant",
-        (_, _, _, "bollard", _) | (_, _, _, "lift_gate", _) => "bollard",
-        (_, _, _, _, "street_cabinet") => "cabinet",
-        (_, _, _, _, "flagpole") => "flagpole",
+        (_, _, _, "bollard", ..) | (_, _, _, "lift_gate", ..) => "bollard",
+        (_, _, _, _, "street_cabinet", _) => "cabinet",
+        (_, _, _, _, "flagpole", _) => "flagpole",
+        (_, _, _, _, _, "level_crossing") | (_, _, _, _, _, "crossing") => "level_crossing",
         _ => return None,
     };
     Some(Furn { p: merc(el.get("lat")?.as_f64()?, el.get("lon")?.as_f64()?), kind: kind.into(), dir: num(tag(el, "direction")) })
@@ -290,7 +301,8 @@ fn poi_of(el: &Value) -> Option<Poi> {
         || matches!(am, "place_of_worship" | "townhall" | "theatre" | "museum" | "university" | "hospital")
         || matches!(t("railway"), "station");
     let kind = [t("tourism"), t("historic"), am, t("shop"), t("railway")].into_iter().find(|s| !s.is_empty()).unwrap_or("poi").to_string();
-    Some(Poi { p, name, kind, major })
+    let seating = match t("outdoor_seating") { "yes" => Some(true), "no" => Some(false), _ => None };
+    Some(Poi { p, name, kind, major, seating })
 }
 
 fn building_of(el: &Value, poly: Poly, part: bool) -> Building {
@@ -314,6 +326,10 @@ fn building_of(el: &Value, poly: Poly, part: bool) -> Building {
         part,
         own: false,
         major,
+        start: t("start_date").or(t("construction_date")).and_then(|d| num(Some(d.trim_start_matches(['~', 'C', 'c', ' '])))).filter(|y| *y > 800.0 && *y < 2100.0),
+        material: t("building:material").or(t("building:facade:material")).unwrap_or("").to_string(),
+        hist: [t("historic"), t("man_made"), t("tourism")].into_iter().flatten().find(|s| !s.is_empty()).unwrap_or("").to_string(),
+        shop: t("shop").is_some() || matches!(t("amenity").unwrap_or(""), "restaurant" | "cafe" | "bar" | "pub" | "fast_food" | "bank" | "pharmacy" | "ice_cream"),
     }
 }
 
@@ -358,7 +374,7 @@ pub fn slim(v: &Value) -> TileData {
                 if let Some(r) = close_ring(g) { out.areas.push(Area { poly: Poly { outer: r, holes: vec![] }, kind: "plaza".into() }); }
                 continue;
             }
-            if matches!(tag(el, "tunnel"), Some("yes" | "culvert" | "building_passage")) && tag(el, "tunnel") != Some("building_passage") { continue; }
+            if matches!(tag(el, "tunnel"), Some("culvert")) { continue; }
             out.roads.push(Road {
                 pts: g,
                 kind: hw.to_string(),
@@ -373,6 +389,7 @@ pub fn slim(v: &Value) -> TileData {
                 park_l: tag(el, "parking:lane:left").or(tag(el, "parking:lane:both")).or(tag(el, "parking:left")).map(String::from),
                 park_r: tag(el, "parking:lane:right").or(tag(el, "parking:lane:both")).or(tag(el, "parking:right")).map(String::from),
                 lit_no: tag(el, "lit") == Some("no"),
+                tunnel: matches!(tag(el, "tunnel"), Some("yes")),
             });
             continue;
         }
@@ -422,7 +439,7 @@ fn slice(raw: &TileData, key: TileKey) -> TileData {
 }
 
 // ---------------------------------------------------------------- Cache + Laden
-fn tile_file(cache: &Path, k: TileKey) -> PathBuf { cache.join("osm-v2").join(format!("16_{}_{}.json", k.x, k.y)) }
+fn tile_file(cache: &Path, k: TileKey) -> PathBuf { cache.join("osm-v3").join(format!("16_{}_{}.json", k.x, k.y)) }
 fn parent_locks() -> &'static Mutex<HashMap<(i32, i32), Arc<Mutex<()>>>> {
     static L: OnceLock<Mutex<HashMap<(i32, i32), Arc<Mutex<()>>>>> = OnceLock::new();
     L.get_or_init(|| Mutex::new(HashMap::new()))

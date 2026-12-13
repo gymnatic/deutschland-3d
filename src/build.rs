@@ -307,20 +307,9 @@ pub fn with_mips(rgba: &[u8], size: usize) -> (Vec<u8>, u32) {
 }
 /// Fassaden-Textur: eine Zelle = 3,6 m x 3,2 m mit Fenster (Rahmen, Sprossen, Brüstung).
 pub fn facade_texture() -> (Vec<u8>, usize, u32) {
-    let s = 64usize;
-    let mut d = vec![0u8; s * s * 4];
-    for y in 0..s {
-        for x in 0..s {
-            let (mut c, win) = ([245u8, 244, 240], x >= 16 && x < 48 && y >= 12 && y < 46);
-            if win {
-                c = [52, 66, 84];
-                if y < 16 || y > 42 || x < 20 || x > 44 || (x >= 31 && x <= 33) { c = [232, 232, 228]; }
-                if y >= 20 && y < 30 && x >= 22 && x < 42 && !(31..=33).contains(&x) { c = [92, 118, 146]; }
-            } else if y >= 46 && y < 50 && x >= 12 && x < 52 { c = [214, 212, 206]; }
-            let i = (y * s + x) * 4;
-            d[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
-        }
-    }
+    // Fenster/Fassade werden vollständig im Shader erzeugt (Stil je Gebäude); hier nur Weiß.
+    let s = 4usize;
+    let d = vec![255u8; s * s * 4];
     let (m, l) = with_mips(&d, s);
     (m, s, l)
 }
@@ -606,12 +595,20 @@ pub fn build_tile(data: &TileData, key: TileKey, o: Origin) -> BuiltTile {
 
     // ---- Gebäude
     let parts: Vec<([f64; 4], [f64; 2])> = data.buildings.iter().filter(|b| b.part).map(|b| { let bb = bbox_of(&b.poly.outer); (bb, [(bb[0] + bb[2]) / 2.0, (bb[1] + bb[3]) / 2.0]) }).collect();
+    let wl_rings: Vec<Vec<V2>> = data.buildings.iter().filter(|b| !b.part && is_windowless(b)).map(|b| b.poly.outer.iter().map(|p| loc(*p)).collect()).collect();
+    let part_wl = |bl: &Building| -> bool {
+        if !bl.part || wl_rings.is_empty() || bl.poly.outer.is_empty() { return false; }
+        let n = bl.poly.outer.len() as f32;
+        let c = bl.poly.outer.iter().map(|p| loc(*p)).fold([0.0f32; 2], |a, p| [a[0] + p[0] / n, a[1] + p[1] / n]);
+        wl_rings.iter().any(|r| pip(c, r))
+    };
+    let shop_pts: Vec<V2> = data.pois.iter().filter(|p| !p.major).map(|p| loc(p.p)).collect();
     for bl in data.buildings.iter().filter(|b| b.own) {
         if !bl.part {
             let bb = bbox_of(&bl.poly.outer);
             if parts.iter().any(|(pb, pc)| pb[0] >= bb[0] && pb[2] <= bb[2] && pb[1] >= bb[1] && pb[3] <= bb[3] && point_in_ring(*pc, &bl.poly.outer)) { continue; }
         }
-        add_building(bl, &loc, &h_loc, &mut walls, &mut plain, &mut colliders, &mut labels);
+        add_building(bl, &loc, &h_loc, &mut walls, &mut plain, &mut colliders, &mut labels, &shop_pts, part_wl(bl));
     }
 
     // ---- Straßen lokal + Knoten-Grad (für Gehweg-Unterbrechungen an Kreuzungen)
@@ -1252,6 +1249,16 @@ fn add_car(m: &mut MeshBuf, p: V2, y: f32, yaw: f32, seed: u64, cols: &mut Vec<C
 }
 
 #[allow(clippy::too_many_arguments)]
+fn is_windowless(b: &Building) -> bool {
+    let kind = b.kind.as_str();
+    let nm = b.name.as_deref().unwrap_or("");
+    matches!(b.hist.as_str(), "monument" | "memorial" | "city_gate" | "archaeological_site" | "ruins" | "wayside_shrine" | "tower" | "chimney" | "water_tower" | "obelisk" | "gate" | "arch" | "castle_wall")
+        || matches!(kind, "cathedral" | "basilica" | "monument" | "bunker" | "silo" | "tank" | "chimney" | "tower" | "gate" | "triumphal_arch" | "obelisk" | "ruins" | "memorial")
+        || ["Brandenburger Tor", "Triumphbogen", "Siegessäule", "Dom ", "Dom,", "Kölner Dom", "Torbogen", "Stadttor"].iter().any(|k| nm.contains(k))
+        || nm == "Dom"
+}
+fn houselike_small(kind: &str, lv: f32) -> bool { matches!(kind, "house" | "detached" | "semidetached_house" | "bungalow" | "villa" | "cabin" | "hut" | "garage" | "garages" | "shed" | "carport") || lv < 1.5 }
+#[allow(clippy::too_many_arguments)]
 fn add_building(
     b: &Building,
     loc: &impl Fn([f64; 2]) -> V2,
@@ -1260,6 +1267,8 @@ fn add_building(
     plain: &mut MeshBuf,
     colliders: &mut Vec<Collider>,
     labels: &mut Vec<LabelB>,
+    shops: &[V2],
+    inherit_wl: bool,
 ) {
     let mut ring = dedupe(b.poly.outer.iter().map(|p| loc(*p)).collect());
     if ring.len() < 3 { return; }
@@ -1300,7 +1309,29 @@ fn add_building(
 
     let given = b.colour.as_deref().and_then(parse_colour);
     let brick_like = given.is_some_and(|c| c[0] as i32 > c[1] as i32 + 22 && c[0] as i32 > c[2] as i32 + 30);
-    let fclass = if brick_like || (given.is_none() && houselike && seed % 100 < 24) { F_BRICK }
+    let windowless = inherit_wl || is_windowless(b);
+    let churchlike = matches!(kind, "church" | "chapel" | "mosque" | "synagogue" | "temple" | "cathedral" | "basilica");
+    let lv = (wall_h / 3.2).max(1.0);
+    let mat_l = b.material.to_lowercase();
+    let glass_mat = matches!(mat_l.as_str(), "glass" | "metal" | "steel" | "aluminium");
+    let office = matches!(kind, "commercial" | "retail" | "supermarket" | "office" | "hotel" | "public" | "civic" | "hospital" | "university" | "school" | "government");
+    let dwelling = matches!(kind, "apartments" | "residential" | "yes" | "dormitory" | "terrace");
+    let style: u8 = if windowless { 4 }
+        else if churchlike { 5 }
+        else if glass_mat || (office && b.start.is_some_and(|y| y >= 1990.0)) || (office && b.start.is_none() && lv >= 4.0 && seed % 100 < 55) { 3 }
+        else if matches!(kind, "industrial" | "warehouse" | "factory" | "manufacture") || b.start.is_some_and(|y| (1946.0..1993.0).contains(&y) && lv >= 3.0) || (b.start.is_none() && dwelling && lv >= 6.0 && seed % 100 < 50) { 2 }
+        else if b.start.is_some_and(|y| y < 1946.0) && lv >= 2.0 || (b.start.is_none() && dwelling && lv >= 3.0 && seed % 100 < 62) { 1 }
+        else { 0 };
+    let shop_row = style != 4 && style != 5 && !houselike_small(kind, lv) && lv >= 2.0 && (b.shop || shops.iter().any(|p| pip(*p, &ring)));
+    let fclass_mat_override = match mat_l.as_str() {
+        "brick" => Some(F_BRICK), "concrete" | "reinforced_concrete" => Some(F_CONCRETE),
+        "stone" | "sandstone" | "granite" | "limestone" | "marble" => Some(F_STONE),
+        "plaster" | "render" | "stucco" | "yes" | "wood" | "timber_framing" => Some(F_PLASTER),
+        _ => None,
+    };
+    let fclass = if let Some(c) = fclass_mat_override { c }
+        else if windowless && !matches!(kind, "bunker" | "silo" | "tank" | "chimney") { F_STONE }
+        else if brick_like || (given.is_none() && houselike && seed % 100 < 24) { F_BRICK }
         else if matches!(kind, "industrial" | "warehouse" | "factory" | "manufacture" | "garage" | "garages" | "hangar") || (given.is_none() && total > 28.0) { F_CONCRETE }
         else if matches!(kind, "church" | "cathedral" | "basilica" | "chapel" | "castle" | "palace") || b.major && given.is_none() { F_STONE }
         else { F_PLASTER };
@@ -1316,7 +1347,7 @@ fn add_building(
     let roof_col = b.roof_colour.as_deref().and_then(parse_colour).unwrap_or_else(|| {
         if pitched { [[158, 78, 58], [132, 62, 50], [84, 88, 96], [110, 70, 58], [170, 96, 70], [64, 66, 72]][(seed >> 8) as usize % 6] } else { [[112, 112, 108], [132, 130, 124], [96, 98, 100]][(seed >> 8) as usize % 3] }
     });
-    let wc = tcol(wall_col, fclass, seed01);
+    let wc = tcol(wall_col, fclass + 4 * style + if shop_row { 32 } else { 0 }, seed01);
     let rc = tcol(roof_col, if pitched { P_TILE } else { P_FLAT }, seed01);
 
     let emit_walls = |walls: &mut MeshBuf, r: &[V2]| {
