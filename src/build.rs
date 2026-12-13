@@ -381,6 +381,47 @@ pub fn build_tile(data: &TileData, key: TileKey, o: Origin) -> BuiltTile {
     let (c, k) = (key.center(), o.k);
     let b = key.bounds();
     let loc = |p: [f64; 2]| -> V2 { [((p[0] - c[0]) * k) as f32, (-(p[1] - c[1])) as f32 * k as f32] };
+    // ---- Tunnel: nur Rampen an beiden Enden werden sichtbar (Rest liegt unter dem Gelände)
+    struct Ramp { pts: Vec<V2>, w: f32, ls: f32, d: f32 }
+    let mut road_list: Vec<Road> = Vec::with_capacity(data.roads.len());
+    let mut ramps: Vec<Ramp> = Vec::new();
+    for r in &data.roads {
+        if !r.tunnel { road_list.push(r.clone()); continue; }
+        let Some(st) = road_style(r) else { continue };
+        if st.w < 3.0 { continue; }
+        let lp: Vec<V2> = r.pts.iter().map(|p| loc(*p)).collect();
+        let total: f32 = lp.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum();
+        if total < 40.0 { continue; }
+        let ls = (total * 0.4).min(60.0);
+        let d = if st.rank >= 7 { 6.0 } else { 5.0 };
+        for rev in [false, true] {
+            let mut order: Vec<usize> = (0..lp.len()).collect();
+            if rev { order.reverse(); }
+            let (mut pm, mut pl): (Vec<[f64; 2]>, Vec<V2>) = (vec![r.pts[order[0]]], vec![lp[order[0]]]);
+            let mut acc = 0.0f32;
+            for w in order.windows(2) {
+                let (a, b2) = (lp[w[0]], lp[w[1]]);
+                let l = (b2[0] - a[0]).hypot(b2[1] - a[1]);
+                if l < 1e-4 { continue; }
+                if acc + l >= ls {
+                    let f = (ls - acc) / l;
+                    let (ma, mb) = (r.pts[w[0]], r.pts[w[1]]);
+                    pm.push([ma[0] + (mb[0] - ma[0]) * f as f64, ma[1] + (mb[1] - ma[1]) * f as f64]);
+                    pl.push([a[0] + (b2[0] - a[0]) * f, a[1] + (b2[1] - a[1]) * f]);
+                    break;
+                }
+                acc += l;
+                pm.push(r.pts[w[1]]);
+                pl.push(b2);
+            }
+            if pl.len() >= 2 {
+                let mut rr = r.clone();
+                rr.pts = pm;
+                road_list.push(rr);
+                ramps.push(Ramp { pts: pl, w: st.w, ls, d });
+            }
+        }
+    }
     let dem_h = |x: f32, z: f32| dem::height(c[0] + x as f64 / k, c[1] - z as f64 / k);
     let half = (TS * k / 2.0) as f32;
     let seed0 = (key.x as u64) * 73856093 ^ (key.y as u64) * 19349663;
@@ -392,7 +433,7 @@ pub fn build_tile(data: &TileData, key: TileKey, o: Origin) -> BuiltTile {
     let cell = |i: usize| -half + (i as f32 - 1.0) * step;
     // Abstand (Rand der Fahrbahn) jeder Rasterzelle zur nächsten befahrbaren Straße
     let mut edge = vec![f32::MAX; w * w];
-    for r in data.roads.iter().filter(|r| !r.bridge) {
+    for r in road_list.iter().filter(|r| !r.bridge) {
         let Some(st) = road_style(r) else { continue };
         if st.w < 3.0 { continue; }
         let pts: Vec<V2> = r.pts.iter().map(|p| loc(*p)).collect();
@@ -415,6 +456,31 @@ pub fn build_tile(data: &TileData, key: TileKey, o: Origin) -> BuiltTile {
             }
         }
     }
+    let mut redge = vec![f32::MAX; w * w];
+    let mut rdepth = vec![0f32; w * w];
+    for rp in &ramps {
+        let reach = rp.w / 2.0 + 7.0;
+        let mut cum = 0.0f32;
+        for sgm in rp.pts.windows(2) {
+            let (a, b2) = (sgm[0], sgm[1]);
+            let (dx, dz) = (b2[0] - a[0], b2[1] - a[1]);
+            let l2 = (dx * dx + dz * dz).max(1e-6);
+            let sl = l2.sqrt();
+            let (x0, x1, z0, z1) = (a[0].min(b2[0]) - reach, a[0].max(b2[0]) + reach, a[1].min(b2[1]) - reach, a[1].max(b2[1]) + reach);
+            let gi = |v: f32| (((v + half) / step + 1.0).floor().max(0.0) as usize).min(w - 1);
+            if !(x1 < cell(0) || x0 > cell(w - 1) || z1 < cell(0) || z0 > cell(w - 1)) {
+                for j in gi(z0)..=gi(z1) {
+                    for i in gi(x0)..=gi(x1) {
+                        let (px, pz) = (cell(i), cell(j));
+                        let t = (((px - a[0]) * dx + (pz - a[1]) * dz) / l2).clamp(0.0, 1.0);
+                        let e = (px - a[0] - t * dx).hypot(pz - a[1] - t * dz) - rp.w / 2.0;
+                        if e < redge[j * w + i] { redge[j * w + i] = e; rdepth[j * w + i] = rp.d * ((cum + t * sl) / rp.ls).clamp(0.0, 1.0); }
+                    }
+                }
+            }
+            cum += sl;
+        }
+    }
     let ss = |a: f32, b: f32, x: f32| { let t = ((x - a) / (b - a)).clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) };
     let mut hg = vec![0f32; w * w];
     for j in 0..w {
@@ -426,11 +492,14 @@ pub fn build_tile(data: &TileData, key: TileKey, o: Origin) -> BuiltTile {
             let micro = (vnoise(wx as f32 * 0.045, wz as f32 * 0.045) - 0.5) * 0.30 + (vnoise(wx as f32 * 0.17, wz as f32 * 0.17) - 0.5) * 0.10;
             let e = edge[j * w + i];
             let wt = if e < 0.5 { 1.0 } else { 1.0 - ss(0.5, 7.0, e) };
-            hg[j * w + i] = if wt > 0.0 {
+            let re = redge[j * w + i];
+            let wr = if re < 2.0 { 1.0 } else if re < 6.5 { 1.0 - ss(2.0, 6.5, re) } else { 0.0 };
+            hg[j * w + i] = if wt > 0.0 || wr > 0.0 {
                 let r = 18.0;
                 let smooth = (base + dem_h(x + r, z) + dem_h(x - r, z) + dem_h(x, z + r) + dem_h(x, z - r)) / 5.0;
                 let free = base + micro;
-                free + (smooth - free) * wt
+                let h0 = free + (smooth - free) * wt;
+                h0 + (smooth - rdepth[j * w + i] - h0) * wr
             } else { base + micro };
         }
     }
@@ -502,7 +571,7 @@ pub fn build_tile(data: &TileData, key: TileKey, o: Origin) -> BuiltTile {
         if let Some(p) = path_of(&[&l.pts], &to_px, false) { pt.stroke(&p, col, Some(cl), &stroke(wm * pxm, None)); }
     }
     // Straßen: Gehweg-Rand, Fahrbahn, wichtige oben; Brücken zuletzt
-    let mut roads: Vec<(&Road, RStyle)> = data.roads.iter().filter(|r| r.foot.as_deref() != Some("crossing")).filter_map(|r| road_style(r).map(|s| (r, s))).collect();
+    let mut roads: Vec<(&Road, RStyle)> = road_list.iter().filter(|r| r.foot.as_deref() != Some("crossing")).filter_map(|r| road_style(r).map(|s| (r, s))).collect();
     roads.sort_by_key(|(r, s)| (r.bridge, s.rank));
     for (r, s) in &roads {
         if let Some(p) = path_of(&[&r.pts], &to_px, false) {
@@ -614,7 +683,7 @@ pub fn build_tile(data: &TileData, key: TileKey, o: Origin) -> BuiltTile {
 
     // ---- Straßen lokal + Knoten-Grad (für Gehweg-Unterbrechungen an Kreuzungen)
     struct LRoad<'a> { r: &'a Road, s: RStyle, pts: Vec<V2> }
-    let lroads: Vec<LRoad> = data.roads.iter().filter(|r| r.foot.as_deref() != Some("crossing")).filter_map(|r| road_style(r).map(|s| LRoad { r, s, pts: dedupe_line(r.pts.iter().map(|p| loc(*p)).collect()) })).filter(|lr| lr.pts.len() >= 2).collect();
+    let lroads: Vec<LRoad> = road_list.iter().filter(|r| !r.tunnel).filter(|r| r.foot.as_deref() != Some("crossing")).filter_map(|r| road_style(r).map(|s| LRoad { r, s, pts: dedupe_line(r.pts.iter().map(|p| loc(*p)).collect()) })).filter(|lr| lr.pts.len() >= 2).collect();
     let key_of = |p: V2| ((p[0] * 50.0).round() as i32, (p[1] * 50.0).round() as i32);
     let mut node_deg: HashMap<(i32, i32), (u32, f32)> = HashMap::new();
     for lr in lroads.iter().filter(|lr| lr.s.rank >= 3) {
@@ -961,6 +1030,48 @@ pub fn build_tile(data: &TileData, key: TileKey, o: Origin) -> BuiltTile {
         }
     }
 
+
+
+    // ---- Tunnelportale: Rampenwände + Portalwand mit dunkler Öffnung
+    {
+        let conc = tcol([156, 154, 148], P_MASONRY, 0.3);
+        let dark = tcol([6, 6, 8], P_RUBBER, 0.2);
+        for rp in &ramps {
+            let smp = resample(&rp.pts, 2.0);
+            if smp.len() < 2 { continue; }
+            let off = rp.w / 2.0 + 1.6;
+            let dep = |s: f32| rp.d * (s / rp.ls).clamp(0.0, 1.0);
+            for side in [-1.0f32, 1.0] {
+                for pr in smp.windows(2) {
+                    let (a, b2) = (&pr[0], &pr[1]);
+                    let pa = [a.p[0] - a.t[1] * off * side, a.p[1] + a.t[0] * off * side];
+                    let pb = [b2.p[0] - b2.t[1] * off * side, b2.p[1] + b2.t[0] * off * side];
+                    let (ya, yb) = (h_loc(pa[0], pa[1]), h_loc(pb[0], pb[1]));
+                    let (ta, tb) = (ya + dep(a.s) + 0.25, yb + dep(b2.s) + 0.25);
+                    let inward = [a.t[1] * side, 0.0, -a.t[0] * side];
+                    plain.quad([[pa[0], ya, pa[1]], [pb[0], yb, pb[1]], [pb[0], tb, pb[1]], [pa[0], ta, pa[1]]], inward, conc);
+                    let cap = 0.35 * side;
+                    let (qa, qb) = ([pa[0] - a.t[1] * cap, pa[1] + a.t[0] * cap], [pb[0] - b2.t[1] * cap, pb[1] + b2.t[0] * cap]);
+                    plain.quad([[pa[0], ta, pa[1]], [pb[0], tb, pb[1]], [qb[0], tb, qb[1]], [qa[0], ta, qa[1]]], [0.0, 1.0, 0.0], conc);
+                }
+            }
+            let e = smp.last().unwrap();
+            let yb = h_loc(e.p[0], e.p[1]);
+            let (nx, nz) = (-e.t[1], e.t[0]);
+            let hw = off + 0.35;
+            let top = yb + rp.d + 1.4;
+            let q = |lat: f32, y: f32, fwd: f32| [e.p[0] + nx * lat + e.t[0] * fwd, y, e.p[1] + nz * lat + e.t[1] * fwd];
+            let face = [-e.t[0], 0.0, -e.t[1]];
+            plain.quad([q(-hw, yb, 0.0), q(hw, yb, 0.0), q(hw, top, 0.0), q(-hw, top, 0.0)], face, conc);
+            let ow = rp.w / 2.0 + 0.2;
+            plain.quad([q(-ow, yb, -0.05), q(ow, yb, -0.05), q(ow, yb + 4.6, -0.05), q(-ow, yb + 4.6, -0.05)], face, dark);
+            // Portalrahmen
+            for sgn in [-1.0f32, 1.0] {
+                plain.quad([q(sgn * ow, yb, -0.08), q(sgn * (ow + 0.5), yb, -0.08), q(sgn * (ow + 0.5), yb + 4.9, -0.08), q(sgn * ow, yb + 4.9, -0.08)], face, conc);
+            }
+            plain.quad([q(-ow - 0.5, yb + 4.6, -0.08), q(ow + 0.5, yb + 4.6, -0.08), q(ow + 0.5, yb + 4.95, -0.08), q(-ow - 0.5, yb + 4.95, -0.08)], face, conc);
+        }
+    }
 
     // ---- Terrassen / Außengastronomie
     {
