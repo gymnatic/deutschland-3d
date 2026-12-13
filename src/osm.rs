@@ -286,7 +286,7 @@ fn furn_of(el: &Value) -> Option<Furn> {
         (_, _, _, "bollard", ..) | (_, _, _, "lift_gate", ..) => "bollard",
         (_, _, _, _, "street_cabinet", _) => "cabinet",
         (_, _, _, _, "flagpole", _) => "flagpole",
-        (_, _, _, _, _, "level_crossing") | (_, _, _, _, _, "crossing") => "level_crossing",
+        (_, _, _, _, _, "level_crossing") => "level_crossing",
         _ => return None,
     };
     Some(Furn { p: merc(el.get("lat")?.as_f64()?, el.get("lon")?.as_f64()?), kind: kind.into(), dir: num(tag(el, "direction")) })

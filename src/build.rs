@@ -578,11 +578,61 @@ pub fn build_tile(data: &TileData, key: TileKey, o: Origin) -> BuiltTile {
             if s.side || r.bridge { pt.stroke(&p, if r.bridge { [90, 90, 92] } else { [176, 172, 164] }, Some(C_PAVE), &stroke((s.w + if r.bridge { 1.2 } else { 4.0 }) * pxm, None)); }
         }
     }
+    // ---- Kreuzungen: Knoten mit >= 3 Straßenarmen
+    struct Arm { d: [f64; 2], w: f32, rank: u8, col: [u8; 3], class: u8, side: bool }
+    struct Jn { p: [f64; 2], arms: Vec<Arm>, maxw: f32, rad: f32 }
+    let mut jmap: HashMap<(i64, i64), Jn> = HashMap::new();
+    for (r, s) in roads.iter().filter(|(r, s)| !r.bridge && !r.tunnel && s.w >= 3.0 && s.rank >= 3) {
+        for i in 0..r.pts.len() {
+            let p = r.pts[i];
+            let key = ((p[0] * 50.0).round() as i64, (p[1] * 50.0).round() as i64);
+            for j in [i.wrapping_sub(1), i + 1] {
+                if j >= r.pts.len() { continue; }
+                let q = r.pts[j];
+                let l = (q[0] - p[0]).hypot(q[1] - p[1]);
+                if l < 1e-9 { continue; }
+                let e = jmap.entry(key).or_insert_with(|| Jn { p, arms: vec![], maxw: 0.0, rad: 0.0 });
+                e.arms.push(Arm { d: [(q[0] - p[0]) / l, (q[1] - p[1]) / l], w: s.w, rank: s.rank, col: s.col, class: s.class, side: s.side });
+                e.maxw = e.maxw.max(s.w);
+            }
+        }
+    }
+    let mut junctions: Vec<Jn> = jmap.into_values().filter(|j| j.arms.len() >= 3).collect();
+    for j in &mut junctions { j.rad = j.maxw / 2.0 + 1.0; }
+    let jn_box = [b[0] - 60.0 / k, b[1] - 60.0 / k, b[2] + 60.0 / k, b[3] + 60.0 / k];
+    junctions.retain(|j| j.p[0] >= jn_box[0] && j.p[0] <= jn_box[2] && j.p[1] >= jn_box[1] && j.p[1] <= jn_box[3]);
+    let disc = |cx: f32, cy: f32, r: f32| -> Option<Path> { let mut pb = PathBuilder::new(); pb.push_circle(cx, cy, r); pb.finish() };
+    for j in &junctions {
+        if j.arms.iter().any(|a| a.side) {
+            let (x, y) = to_px(j.p);
+            if let Some(p) = disc(x, y, (j.rad + 2.4) * pxm) { pt.fill(&p, [176, 172, 164], C_PAVE, FillRule::Winding); }
+        }
+    }
+    // Linien an Kreuzungen auslassen
+    let cut_poly = |pts: &[[f64; 2]]| -> Vec<Vec<[f64; 2]>> {
+        let bb = bbox_of(pts);
+        let near: Vec<&Jn> = junctions.iter().filter(|j| j.p[0] >= bb[0] - 30.0 / k && j.p[0] <= bb[2] + 30.0 / k && j.p[1] >= bb[1] - 30.0 / k && j.p[1] <= bb[3] + 30.0 / k).collect();
+        if near.is_empty() { return vec![pts.to_vec()]; }
+        let mut out: Vec<Vec<[f64; 2]>> = vec![];
+        let mut cur: Vec<[f64; 2]> = vec![];
+        let blocked = |q: [f64; 2]| near.iter().any(|j| (q[0] - j.p[0]).hypot(q[1] - j.p[1]) * k < (j.rad + 0.3) as f64);
+        for w in pts.windows(2) {
+            let l = ((w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) * k) as f32;
+            let n = (l / 1.5).ceil().max(1.0) as usize;
+            for i in 0..=n {
+                let f = i as f64 / n as f64;
+                let q = [w[0][0] + (w[1][0] - w[0][0]) * f, w[0][1] + (w[1][1] - w[0][1]) * f];
+                if blocked(q) { if cur.len() >= 2 { out.push(std::mem::take(&mut cur)); } else { cur.clear(); } } else { cur.push(q); }
+            }
+        }
+        if cur.len() >= 2 { out.push(cur); }
+        out
+    };
     for (r, s) in &roads {
         if let Some(p) = path_of(&[&r.pts], &to_px, false) {
             pt.stroke(&p, s.col, Some(s.class), &stroke(s.w * pxm, None));
             if s.rank >= 5 && s.w >= 6.0 && !r.kind.ends_with("_link") {
-                pt.stroke(&p, [232, 232, 224], None, &stroke(0.16 * pxm, Some(vec![2.5 * pxm, 6.0 * pxm])));
+                for piece in cut_poly(&r.pts) { if let Some(pp) = path_of(&[&piece], &to_px, false) { pt.stroke(&pp, [232, 232, 224], None, &stroke(0.16 * pxm, Some(vec![2.5 * pxm, 6.0 * pxm]))); } }
             }
             if s.rank >= 7 && s.w >= 8.0 {
                 for sgn in [-1.0f64, 1.0] {
@@ -593,9 +643,29 @@ pub fn build_tile(data: &TileData, key: TileKey, o: Origin) -> BuiltTile {
                         let (nx, ny) = (-dy / l * off, dx / l * off);
                         [[w[0][0] + nx, w[0][1] + ny], [w[1][0] + nx, w[1][1] + ny]]
                     }).collect();
-                    if let Some(p) = path_of(&[&pts], &to_px, false) { pt.stroke(&p, [226, 226, 218], None, &stroke(0.15 * pxm, None)); }
+                    for piece in cut_poly(&pts) { if let Some(pp) = path_of(&[&piece], &to_px, false) { pt.stroke(&pp, [226, 226, 218], None, &stroke(0.15 * pxm, None)); } }
                 }
             }
+        }
+    }
+    for j in &junctions {
+        let top = j.arms.iter().max_by_key(|a| a.rank).unwrap();
+        let (x, y) = to_px(j.p);
+        if let Some(p) = disc(x, y, j.rad * pxm) { pt.fill(&p, top.col, top.class, FillRule::Winding); }
+    }
+    let sig_near = |p: [f64; 2]| data.furn.iter().any(|f| matches!(f.kind.as_str(), "traffic_signals" | "stop" | "give_way") && (f.p[0] - p[0]).hypot(f.p[1] - p[1]) * k < 35.0);
+    let mut gen_zebras: Vec<([f64; 2], [f64; 2], f32)> = vec![];
+    for j in &junctions {
+        let sig = sig_near(j.p);
+        let maxr = j.arms.iter().map(|a| a.rank).max().unwrap_or(0);
+        for a in &j.arms {
+            if a.w < 4.0 || !(sig || a.rank < maxr) { continue; }
+            let nrm = [-a.d[1], a.d[0]];
+            let along = |m: f32| [j.p[0] + a.d[0] * m as f64 / k, j.p[1] + a.d[1] * m as f64 / k];
+            let sl = along(j.rad + if sig { 4.9 } else { 1.0 });
+            let (p0, p1) = ([sl[0] + nrm[0] * 0.1 / k, sl[1] + nrm[1] * 0.1 / k], [sl[0] + nrm[0] * (a.w as f64 / 2.0 - 0.15) / k, sl[1] + nrm[1] * (a.w as f64 / 2.0 - 0.15) / k]);
+            if let Some(pp) = path_of(&[&[p0, p1][..]], &to_px, false) { pt.stroke(&pp, [236, 236, 230], None, &stroke(0.5 * pxm, None)); }
+            if sig && a.rank >= 4 { gen_zebras.push((along(j.rad + 2.9), a.d, a.w)); }
         }
     }
     // Zebrastreifen: aus footway=crossing-Wegen und highway=crossing-Knoten
@@ -620,6 +690,10 @@ pub fn build_tile(data: &TileData, key: TileKey, o: Origin) -> BuiltTile {
             }
         }
         if best.0 < 8.0 { zebras.push((f.p, best.1, best.2)); }
+    }
+    for g in gen_zebras {
+        if zebras.iter().any(|z| (z.0[0] - g.0[0]).hypot(z.0[1] - g.0[1]) * k < 14.0) { continue; }
+        zebras.push(g);
     }
     for (cen, dir, wr) in &zebras {
         let perp = [-dir[1], dir[0]];
@@ -974,6 +1048,47 @@ pub fn build_tile(data: &TileData, key: TileKey, o: Origin) -> BuiltTile {
         }
     }
 
+    // ---- Bahnübergänge: Position, Straßenrichtung/-breite, Schienenrichtung
+    struct Lc { p: V2, rw: f32, rt: V2, tt: V2, half: f32 }
+    let mut lcs: Vec<Lc> = Vec::new();
+    {
+        let rail_lines: Vec<Vec<V2>> = data.lines.iter().filter(|l| matches!(l.kind.as_str(), "rail:rail" | "rail:light_rail" | "rail:narrow_gauge")).map(|l| dedupe_line(l.pts.iter().map(|p| loc(*p)).collect())).collect();
+        for f in data.furn.iter().filter(|f| f.kind == "level_crossing") {
+            let p = loc(f.p);
+            if !inside_tile(p) { continue; }
+            let mut best: Option<(f32, f32, V2)> = None;
+            for lr in lroads.iter().filter(|lr| lr.s.w >= 3.0 && !lr.r.bridge && !matches!(lr.r.kind.as_str(), "footway" | "path" | "cycleway" | "steps" | "pedestrian")) {
+                for sg in lr.pts.windows(2) {
+                    let (a, b2) = (sg[0], sg[1]);
+                    let (dx, dz) = (b2[0] - a[0], b2[1] - a[1]);
+                    let l2 = (dx * dx + dz * dz).max(1e-6);
+                    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dz) / l2).clamp(0.0, 1.0);
+                    let d = (a[0] + t * dx - p[0]).hypot(a[1] + t * dz - p[1]);
+                    if best.is_none_or(|bb| d < bb.0) { best = Some((d, lr.s.w, [dx / l2.sqrt(), dz / l2.sqrt()])); }
+                }
+            }
+            let Some((d, rw, tt)) = best else { continue };
+            if d > 8.0 { continue; }
+            let mut rbest: Option<(f32, V2)> = None;
+            for rl in &rail_lines {
+                for sg in rl.windows(2) {
+                    let (a, b2) = (sg[0], sg[1]);
+                    let (dx, dz) = (b2[0] - a[0], b2[1] - a[1]);
+                    let l2 = (dx * dx + dz * dz).max(1e-6);
+                    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dz) / l2).clamp(0.0, 1.0);
+                    let dd = (a[0] + t * dx - p[0]).hypot(a[1] + t * dz - p[1]);
+                    if rbest.is_none_or(|bb| dd < bb.0) { rbest = Some((dd, [dx / l2.sqrt(), dz / l2.sqrt()])); }
+                }
+            }
+            let Some((rd, rt)) = rbest else { continue };
+            if rd > 6.0 { continue; }
+            let sin = (tt[0] * rt[1] - tt[1] * rt[0]).abs().max(0.35);
+            lcs.push(Lc { p, rw, rt, tt, half: (rw / sin / 2.0 + 0.6).min(14.0) });
+        }
+    }
+    if std::env::var("D3D_DEBUG").is_ok() && !lcs.is_empty() { eprintln!("BAHNUEBERGANG {} (Tile {},{}) bei {:?}", lcs.len(), key.x, key.y, lcs[0].p); }
+    let in_lc = |q: V2| lcs.iter().any(|lc| (q[0] - lc.p[0]).hypot(q[1] - lc.p[1]) < lc.half + 0.4);
+
     // ---- Schienen (3D) + Schwellen
     let mut rail_budget = 6000usize;
     for l in data.lines.iter().filter(|l| l.kind.starts_with("rail:") && l.kind != "rail:tram") {
@@ -986,14 +1101,51 @@ pub fn build_tile(data: &TileData, key: TileKey, o: Origin) -> BuiltTile {
             let ya = h_loc(a.p[0], a.p[1]);
             let yb = h_loc(bq.p[0], bq.p[1]);
             let nrm = [-a.t[1], a.t[0]];
+            let flush = in_lc(a.p);
             for sgn in [-0.7175f32, 0.7175] {
                 let pa = [a.p[0] + nrm[0] * sgn, a.p[1] + nrm[1] * sgn];
                 let pb = [bq.p[0] + nrm[0] * sgn, bq.p[1] + nrm[1] * sgn];
-                add_beam(&mut plain, [pa[0], ya + 0.17, pa[1]], [pb[0], yb + 0.17, pb[1]], 0.07, 0.15, tcol([120, 116, 110], P_METAL, 0.2));
+                if flush { add_beam(&mut plain, [pa[0], ya + 0.05, pa[1]], [pb[0], yb + 0.05, pb[1]], 0.07, 0.04, tcol([120, 116, 110], P_METAL, 0.2)); }
+                else { add_beam(&mut plain, [pa[0], ya + 0.17, pa[1]], [pb[0], yb + 0.17, pb[1]], 0.07, 0.15, tcol([120, 116, 110], P_METAL, 0.2)); }
             }
-            if (a.s / 0.65).fract() < 1.6 / 0.65 - 1.0 || true {
+            if !flush {
                 let yaw = (-a.t[1]).atan2(a.t[0]);
                 add_box(&mut plain, [a.p[0], ya + 0.05, a.p[1]], [0.26, 0.13, 2.6], yaw + 0.0, tcol([110, 104, 98], P_MASONRY, rnd(a.s as u64)));
+            }
+        }
+    }
+    // Übergang: Betonplatten, Schranken, Andreaskreuze
+    for lc in &lcs {
+        let y = h_loc(lc.p[0], lc.p[1]);
+        let slab = tcol([66, 66, 68], P_MASONRY, 0.5);
+        let rn = [-lc.rt[1], lc.rt[0]];
+        let c = |a: f32, bq: f32, dy: f32| [lc.p[0] + lc.rt[0] * a + rn[0] * bq, y + dy, lc.p[1] + lc.rt[1] * a + rn[1] * bq];
+        plain.quad([c(-lc.half, -1.75, 0.045), c(lc.half, -1.75, 0.045), c(lc.half, 1.75, 0.045), c(-lc.half, 1.75, 0.045)], [0.0, 1.0, 0.0], slab);
+        let tn = [-lc.tt[1], lc.tt[0]];
+        let white = tcol([238, 238, 234], P_CARPAINT, 0.2);
+        let red = tcol([188, 24, 28], P_CARPAINT, 0.2);
+        let grey = tcol([70, 72, 76], P_METAL, 0.2);
+        for e in [-1.0f32, 1.0] {
+            let d = lc.half.max(3.2) + 2.2;
+            let side = -e;
+            let post = [lc.p[0] + lc.tt[0] * e * d + tn[0] * side * (lc.rw / 2.0 + 0.9), lc.p[1] + lc.tt[1] * e * d + tn[1] * side * (lc.rw / 2.0 + 0.9)];
+            let py = h_loc(post[0], post[1]) + 0.1;
+            add_box(&mut plain, [post[0], py, post[1]], [0.3, 1.2, 0.3], 0.0, white);
+            for i in 0..7 { add_box(&mut plain, [post[0], py + 1.2 + i as f32 * 0.55, post[1]], [0.09, 0.55, 0.09], 0.0, if i % 2 == 0 { red } else { white }); }
+            // Andreaskreuz
+            let sp = [post[0] + tn[0] * side * 1.3, post[1] + tn[1] * side * 1.3];
+            let sy = h_loc(sp[0], sp[1]) + 0.1;
+            add_cyl(&mut plain, [sp[0], sy, sp[1]], 0.04, 2.6, 6, grey);
+            let nrm_f = [lc.tt[0] * e, 0.0, lc.tt[1] * e];
+            let cen = [sp[0] + lc.tt[0] * e * 0.06, sy + 2.35, sp[1] + lc.tt[1] * e * 0.06];
+            for sgn in [-1.0f32, 1.0] {
+                let ax = [(tn[0] * 0.7071), 0.7071 * sgn, tn[1] * 0.7071];
+                let pr = [-tn[0] * 0.7071 * sgn, 0.7071, -tn[1] * 0.7071 * sgn];
+                for (w, len, col, off) in [(0.2f32, 1.5f32, red, 0.0f32), (0.12, 1.4, white, 0.012)] {
+                    let o = [nrm_f[0] * off, 0.0, nrm_f[2] * off];
+                    let q = |a: f32, bq: f32| [cen[0] + ax[0] * a + pr[0] * bq + o[0], cen[1] + ax[1] * a + pr[1] * bq, cen[2] + ax[2] * a + pr[2] * bq + o[2]];
+                    plain.quad([q(-len / 2.0, -w / 2.0), q(len / 2.0, -w / 2.0), q(len / 2.0, w / 2.0), q(-len / 2.0, w / 2.0)], nrm_f, col);
+                }
             }
         }
     }
