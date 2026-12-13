@@ -1,0 +1,36 @@
+[package]
+name = "deutschland3d"
+version = "0.1.0"
+edition = "2021"
+description = "Deutschland 3D – begehbares 1:1-Modell Deutschlands auf Basis von OpenStreetMap-Daten"
+license = "MIT"
+
+[dependencies]
+bevy = { version = "0.16", default-features = false, features = [
+  "bevy_asset", "bevy_core_pipeline", "bevy_pbr", "bevy_render", "bevy_winit",
+  "bevy_window", "bevy_log", "bevy_text", "bevy_ui", "bevy_color", "default_font",
+  "multi_threaded", "x11", "wayland", "tonemapping_luts", "png", "std", "async_executor",
+] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots", "gzip", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+png = "0.17"
+earcutr = "0.4"
+dirs = "5"
+tiny-skia = "0.11"
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+
+[package.metadata.packager]
+product-name = "Deutschland 3D"
+identifier = "de.deutschland3d.game"
+description = "Ein 3D-Spiel im Maßstab 1:1 auf Basis echter Kartendaten"
+formats = ["nsis", "dmg", "deb", "appimage"]
