@@ -1666,7 +1666,9 @@ fn add_building(
     let glass_mat = matches!(mat_l.as_str(), "glass" | "metal" | "steel" | "aluminium");
     let office = matches!(kind, "commercial" | "retail" | "supermarket" | "office" | "hotel" | "public" | "civic" | "hospital" | "university" | "school" | "government");
     let dwelling = matches!(kind, "apartments" | "residential" | "yes" | "dormitory" | "terrace");
-    let style: u8 = if windowless { 4 }
+    let garage = matches!(kind, "garage" | "garages" | "shed" | "hut" | "cabin" | "service" | "kiosk");
+    let carport = matches!(kind, "carport");
+    let style: u8 = if windowless || garage { 4 }
         else if churchlike { 5 }
         else if glass_mat || (office && b.start.is_some_and(|y| y >= 1990.0)) || (office && b.start.is_none() && lv >= 4.0 && seed % 100 < 55) { 3 }
         else if matches!(kind, "industrial" | "warehouse" | "factory" | "manufacture") || b.start.is_some_and(|y| (1946.0..1993.0).contains(&y) && lv >= 3.0) || (b.start.is_none() && dwelling && lv >= 6.0 && seed % 100 < 50) { 2 }
@@ -1716,8 +1718,10 @@ fn add_building(
             u += len;
         }
     };
-    emit_walls(walls, &ring);
-    for h in &holes { emit_walls(walls, h); }
+    if !carport {
+        emit_walls(walls, &ring);
+        for h in &holes { emit_walls(walls, h); }
+    }
 
     // Sockel und Traufgesims als echte Geometrie (Reliefwirkung der Fassade)
     if !b.part && area > 30.0 {
@@ -1769,6 +1773,32 @@ fn add_building(
             let len = (g1[0] - g0[0]).hypot(g1[2] - g0[2]);
             walls.tri([g0, g1, rr], [[0.0, (y1 - y0) / 3.2], [len / 3.6, (y1 - y0) / 3.2], [len / 7.2, (y1 + rh - y0) / 3.2]], want, wc);
         }
+        // Dachgauben
+        if !b.part && area > 70.0 && rh > 2.2 && rnd(seed + 601) < 0.5 && (dwelling || office) {
+            let (rd, rl) = ([r2[0] - r1[0], r2[2] - r1[2]], (r2[0] - r1[0]).hypot(r2[2] - r1[2]));
+            if rl > 5.0 {
+                let dir = [rd[0] / rl, rd[1] / rl];
+                let hwid = l(0).min(l(1)) / 2.0;
+                let yaw = (-dir[1]).atan2(dir[0]);
+                let tile = tcol([90, 94, 100], P_TILE, 0.3);
+                let wallc = tcol([230, 228, 220], F_PLASTER, 0.2);
+                let glassc = tcol([20, 26, 34], P_GLASS, 0.3);
+                let nd = (rl / 5.0).floor().clamp(1.0, 3.0) as usize;
+                for side in [-1.0f32, 1.0] {
+                    for i in 0..nd {
+                        let f = (i as f32 + 0.5) / nd as f32;
+                        let d = hwid * 0.5;
+                        let nx = [-dir[1], dir[0]];
+                        let c = [r1[0] + rd[0] * f + nx[0] * d * side, r1[2] + rd[1] * f + nx[1] * d * side];
+                        if !pip(c, &ring) { continue; }
+                        let yb = y1 + rh * (1.0 - 0.5) - 0.15;
+                        add_box(plain, [c[0], yb, c[1]], [1.5, 1.25, 1.3], yaw, wallc);
+                        add_box(plain, [c[0] + nx[0] * 0.63 * side, yb + 0.15, c[1] + nx[1] * 0.63 * side], [1.0, 0.85, 0.06], yaw, glassc);
+                        add_box(plain, [c[0], yb + 1.25, c[1]], [1.75, 0.16, 1.6], yaw, tile);
+                    }
+                }
+            }
+        }
         ridge = Some([(r1[0] * 0.65 + r2[0] * 0.35), y1 + rh, (r1[2] * 0.65 + r2[2] * 0.35)]);
     } else if hip {
         let apex = [centroid[0], y1 + rh, centroid[1]];
@@ -1811,7 +1841,185 @@ fn add_building(
         }
     }
 
-    if b.min_h < 2.5 {
+
+    // ---- Balkone
+    if !b.part && !garage && !carport && b.min_h < 0.5 && lv >= 3.0 && (style == 1 || style == 2 || (style == 0 && dwelling)) && rnd(seed + 501) < 0.42 {
+        let slabc = tcol([186, 182, 174], P_MASONRY, seed01);
+        let railc = tcol([36, 40, 44], P_METAL, 0.3);
+        let panelc = tcol([wall_col[0].saturating_sub(14), wall_col[1].saturating_sub(14), wall_col[2].saturating_sub(14)], P_MASONRY, seed01);
+        let mut u0 = 0.0f32;
+        let mut made = 0;
+        for i in 0..n {
+            let (p, q) = (ring[i], ring[(i + 1) % n]);
+            let (dx, dz) = (q[0] - p[0], q[1] - p[1]);
+            let len = dx.hypot(dz);
+            let start = u0;
+            u0 += len;
+            if len < 7.2 || rnd(seed + 510 + i as u64) < 0.45 { continue; }
+            let (tx, tz) = (dx / len, dz / len);
+            let nrm = [tz, -tx];
+            let yaw = (-dz).atan2(dx);
+            let wd = if style == 2 { 2.6 } else { 2.0 };
+            let mut kcell = (start / 3.6).ceil() as i32;
+            loop {
+                let s = (kcell as f32 + 0.5) * 3.6 - start;
+                kcell += 2;
+                if s > len - 1.6 { break; }
+                if s < 1.6 { continue; }
+                let mut r = 2;
+                while y0 + 3.2 * (r as f32 + 1.0) <= y1 - 0.4 && made < 36 {
+                    let ys = y0 + 3.2 * r as f32 + 0.12;
+                    let c = [p[0] + tx * s + nrm[0] * 0.7, p[1] + tz * s + nrm[1] * 0.7];
+                    add_box(plain, [c[0], ys, c[1]], [wd, 0.14, 1.4], yaw, slabc);
+                    let fr = [c[0] + nrm[0] * 0.64, c[1] + nrm[1] * 0.64];
+                    if style == 2 {
+                        add_box(plain, [fr[0], ys + 0.14, fr[1]], [wd, 1.0, 0.08], yaw, panelc);
+                        for sg in [-1.0f32, 1.0] { add_box(plain, [c[0] + tx * wd / 2.0 * sg, ys + 0.14, c[1] + tz * wd / 2.0 * sg], [0.08, 1.0, 1.4], yaw, panelc); }
+                    } else {
+                        add_box(plain, [fr[0], ys + 1.06, fr[1]], [wd, 0.05, 0.05], yaw, railc);
+                        for sg in [-1.0f32, 1.0] { add_box(plain, [c[0] + tx * wd / 2.0 * sg, ys + 1.06, c[1]  + tz * wd / 2.0 * sg], [0.05, 0.05, 1.4], yaw, railc); }
+                        for pp in [-1.0f32, -0.33, 0.33, 1.0] { add_box(plain, [fr[0] + tx * wd / 2.0 * pp, ys + 0.14, fr[1] + tz * wd / 2.0 * pp], [0.04, 0.95, 0.04], yaw, railc); }
+                        for sg in [-1.0f32, 1.0] { add_box(plain, [c[0] + tx * wd / 2.0 * sg, ys + 0.14, c[1] + tz * wd / 2.0 * sg], [0.04, 0.95, 0.04], yaw, railc); }
+                    }
+                    made += 1;
+                    r += 1;
+                }
+            }
+        }
+        if made > 0 && std::env::var("D3D_DEBUG").is_ok() { { let ll = unmerc(b.poly.outer[0]); eprintln!("BALKON {} bei {:.5},{:.5}", made, ll.0, ll.1); } }
+    }
+
+    // ---- Garagen: Tore; Carports: Stützen + Dach
+    if garage && n >= 3 && !b.part {
+        let mut edges: Vec<(f32, usize)> = (0..n).map(|i| ((ring[(i + 1) % n][0] - ring[i][0]).hypot(ring[(i + 1) % n][1] - ring[i][1]), i)).collect();
+        edges.sort_by(|a, c| a.0.partial_cmp(&c.0).unwrap_or(std::cmp::Ordering::Equal));
+        let (short, long) = (edges[0], edges[edges.len() - 1]);
+        let pick = if short.0 >= 2.4 && short.0 <= 5.5 && long.0 > short.0 * 1.3 && kind == "garage" { short } else { long };
+        let (p, q) = (ring[pick.1], ring[(pick.1 + 1) % n]);
+        let (dx, dz) = (q[0] - p[0], q[1] - p[1]);
+        let len = pick.0;
+        if len >= 2.4 {
+            let (tx, tz) = (dx / len, dz / len);
+            let nrm = [tz, 0.0, -tx];
+            let nd = ((len / 3.0).floor() as usize).clamp(1, 8);
+            let pal: [[u8; 3]; 5] = [[236, 236, 230], [170, 176, 180], [118, 64, 50], [66, 104, 70], [196, 156, 96]];
+            let col = tcol(pal[(hash(seed + 31) % 5) as usize], P_METAL, 0.3);
+            let frame = tcol([wall_col[0].saturating_sub(40), wall_col[1].saturating_sub(40), wall_col[2].saturating_sub(40)], P_MASONRY, 0.4);
+            let ground = ymin + 0.02;
+            for k in 0..nd {
+                let cs = (k as f32 + 0.5) * len / nd as f32;
+                let dw = (len / nd as f32 - 0.5).clamp(1.6, 2.6);
+                let c = [p[0] + tx * cs + nrm[0] * 0.03, p[1] + tz * cs + nrm[2] * 0.03];
+                let (a, bq) = ([c[0] - tx * dw / 2.0, c[1] - tz * dw / 2.0], [c[0] + tx * dw / 2.0, c[1] + tz * dw / 2.0]);
+                let hgt = (wall_h - 0.5).min(2.1);
+                let f2 = 0.12;
+                plain.quad([[a[0] - tx * f2, ground, a[1] - tz * f2], [bq[0] + tx * f2, ground, bq[1] + tz * f2], [bq[0] + tx * f2, ground + hgt + f2, bq[1] + tz * f2], [a[0] - tx * f2, ground + hgt + f2, a[1] - tz * f2]], nrm, frame);
+                let o = [nrm[0] * 0.015, nrm[2] * 0.015];
+                plain.quad([[a[0] + o[0], ground, a[1] + o[1]], [bq[0] + o[0], ground, bq[1] + o[1]], [bq[0] + o[0], ground + hgt, bq[1] + o[1]], [a[0] + o[0], ground + hgt, a[1] + o[1]]], nrm, col);
+                for rib in 1..4 {
+                    let yy = ground + hgt * rib as f32 / 4.0;
+                    let o2 = [nrm[0] * 0.025, nrm[2] * 0.025];
+                    plain.quad([[a[0] + o2[0], yy, a[1] + o2[1]], [bq[0] + o2[0], yy, bq[1] + o2[1]], [bq[0] + o2[0], yy + 0.03, bq[1] + o2[1]], [a[0] + o2[0], yy + 0.03, a[1] + o2[1]]], nrm, frame);
+                }
+            }
+        }
+    }
+    if carport && n >= 3 {
+        let post = tcol([70, 72, 76], P_METAL, 0.3);
+        let roof = tcol([96, 98, 102], P_FLAT, 0.4);
+        let mut flat: Vec<f64> = ring.iter().flat_map(|p| [p[0] as f64, p[1] as f64]).collect();
+        if let Ok(tris) = earcutr::earcut(&flat, &[], 2) {
+            for t in tris.chunks_exact(3) {
+                let v = |i: usize| [flat[i * 2] as f32, ymin + 2.5, flat[i * 2 + 1] as f32];
+                plain.tri([v(t[0]), v(t[1]), v(t[2])], [[0.0; 2]; 3], [0.0, 1.0, 0.0], roof);
+                plain.tri([v(t[0]), v(t[1]), v(t[2])], [[0.0; 2]; 3], [0.0, -1.0, 0.0], roof);
+            }
+        }
+        flat.clear();
+        for p in &ring { add_box(plain, [p[0], ymin, p[1]], [0.14, 2.5, 0.14], 0.0, post); }
+    }
+
+    // ---- Flachdach: Aufbauten, Dachterrasse, Solar
+    if !pitched && !gable && !hip && holes.is_empty() && !b.part && !garage && !carport && area > 60.0 && wall_h > 5.0 {
+        let edge_d = |pt: V2| -> f32 {
+            let mut m = f32::MAX;
+            for i in 0..n {
+                let (a, bq) = (ring[i], ring[(i + 1) % n]);
+                let (dx, dz) = (bq[0] - a[0], bq[1] - a[1]);
+                let l2 = (dx * dx + dz * dz).max(1e-6);
+                let t = (((pt[0] - a[0]) * dx + (pt[1] - a[1]) * dz) / l2).clamp(0.0, 1.0);
+                m = m.min((a[0] + t * dx - pt[0]).hypot(a[1] + t * dz - pt[1]));
+            }
+            m
+        };
+        let bbx = ring.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |m, p| [m[0].min(p[0]), m[1].min(p[1]), m[2].max(p[0]), m[3].max(p[1])]);
+        let mut cands: Vec<V2> = vec![];
+        let mut gx = bbx[0] + 1.5;
+        while gx < bbx[2] {
+            let mut gz = bbx[1] + 1.5;
+            while gz < bbx[3] {
+                let pnt = [gx, gz];
+                if pip(pnt, &ring) && edge_d(pnt) > 1.6 && cands.len() < 400 { cands.push(pnt); }
+                gz += 2.0;
+            }
+            gx += 2.0;
+        }
+        if !cands.is_empty() {
+            cands.sort_by(|a, c| ((a[0] - centroid[0]).hypot(a[1] - centroid[1])).partial_cmp(&(c[0] - centroid[0]).hypot(c[1] - centroid[1])).unwrap_or(std::cmp::Ordering::Equal));
+            let rt = y1 + 0.02;
+            let grey = tcol([150, 150, 148], P_METAL, 0.3);
+            let dark = tcol([70, 72, 76], P_METAL, 0.3);
+            if lv >= 4.0 && rnd(seed + 701) < 0.7 {
+                let c = cands[0];
+                add_box(plain, [c[0], rt, c[1]], [3.0, 2.5, 2.6], 0.0, tcol(wall_col, P_MASONRY, seed01));
+                add_box(plain, [c[0], rt + 2.5, c[1]], [3.3, 0.14, 2.9], 0.0, tcol([110, 110, 108], P_FLAT, 0.2));
+            }
+            for i in 0..(1 + (hash(seed + 703) % 3) as usize) {
+                let c = cands[(rnd(seed + 710 + i as u64) * cands.len() as f32) as usize % cands.len()];
+                add_box(plain, [c[0], rt, c[1]], [0.9 + 0.4 * rnd(seed + 720 + i as u64), 0.7, 0.9], rnd(seed + 730 + i as u64), grey);
+                add_cyl(plain, [c[0] + 1.0, rt, c[1] + 0.3], 0.16, 0.9, 6, dark);
+            }
+            if (dwelling || office) && lv >= 3.0 && area > 90.0 && rnd(seed + 777) < 0.3 {
+                // Dachterrasse: Holzdeck, Liegen, Schirm, Pflanzkübel
+                let c = cands[(cands.len() / 3).min(cands.len() - 1)];
+                let (hx, hz) = (2.8f32, 2.2f32);
+                let ok = [(-hx, -hz), (hx, -hz), (hx, hz), (-hx, hz)].iter().all(|(ox, oz)| { let q = [c[0] + ox, c[1] + oz]; pip(q, &ring) && edge_d(q) > 0.8 });
+                if ok {
+                    add_box(plain, [c[0], rt, c[1]], [hx * 2.0, 0.1, hz * 2.0], 0.0, tcol([138, 104, 70], P_WOOD, 0.5));
+                    let cloth = tcol([226, 220, 200], P_CARPAINT, 0.3);
+                    for sx in [-1.0f32, 1.0] { add_box(plain, [c[0] + sx * 1.6, rt + 0.1, c[1] - 0.6], [0.7, 0.28, 1.8], 0.0, cloth); }
+                    add_cyl(plain, [c[0] + 0.3, rt + 0.1, c[1] + 1.3], 0.03, 2.3, 5, dark);
+                    for i in 0..8 {
+                        let (a0, a1) = (i as f32 / 8.0 * std::f32::consts::TAU, (i + 1) as f32 / 8.0 * std::f32::consts::TAU);
+                        let (p0, p1) = ([c[0] + 0.3 + a0.cos() * 1.5, rt + 2.1, c[1] + 1.3 + a0.sin() * 1.5], [c[0] + 0.3 + a1.cos() * 1.5, rt + 2.1, c[1] + 1.3 + a1.sin() * 1.5]);
+                        plain.tri([p0, p1, [c[0] + 0.3, rt + 2.55, c[1] + 1.3]], [[0.0; 2]; 3], [0.0, 1.0, 0.0], cloth);
+                    }
+                    for (px, pz) in [(-2.6f32, 1.9f32), (2.6, 1.9), (0.0, -2.0)] {
+                        add_box(plain, [c[0] + px, rt + 0.1, c[1] + pz], [0.5, 0.45, 0.5], 0.0, tcol([120, 96, 80], P_MASONRY, 0.5));
+                        add_blob(plain, [c[0] + px, rt + 0.85, c[1] + pz], [0.45, 0.4, 0.45], tcol([58, 108, 52], P_FOLIAGE, 0.5), seed + (px * 10.0) as u64, 3, 6);
+                    }
+                }
+            }
+            if rnd(seed + 888) < 0.2 && area > 120.0 && cands.len() > 20 {
+                let c = cands[cands.len() / 2];
+                let pc = tcol([22, 34, 66], P_GLASS, 0.4);
+                for rr in 0..2 {
+                    for cc in 0..3 {
+                        let (x0, z0) = (c[0] + cc as f32 * 1.8, c[1] + rr as f32 * 2.4);
+                        if !pip([x0 + 1.7, z0 + 1.5], &ring) || edge_d([x0, z0]) < 1.0 { continue; }
+                        plain.quad([[x0, rt + 0.15, z0 + 1.5], [x0 + 1.7, rt + 0.15, z0 + 1.5], [x0 + 1.7, rt + 0.65, z0], [x0, rt + 0.65, z0]], [0.0, 0.9, -0.4], pc);
+                    }
+                }
+            }
+            if dwelling && rnd(seed + 910) < 0.35 {
+                let c = cands[cands.len() - 1];
+                add_cyl(plain, [c[0], rt, c[1]], 0.03, 3.0, 5, dark);
+                add_cyl(plain, [c[0], rt + 2.6, c[1]], 0.42, 0.04, 8, tcol([205, 205, 200], P_METAL, 0.3));
+            }
+        }
+    }
+
+    if b.min_h < 2.5 && !carport {
         let (mut mn, mut mx) = ([f32::MAX; 2], [f32::MIN; 2]);
         for p in &ring { mn = [mn[0].min(p[0]), mn[1].min(p[1])]; mx = [mx[0].max(p[0]), mx[1].max(p[1])]; }
         colliders.push(Collider { min: mn, max: mx, ring: ring.clone() });
