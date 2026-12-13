@@ -240,6 +240,7 @@ fn area_style(k: &str) -> ([u8; 3], u8, u8) {
         "forest" => ([62, 98, 54], 4, C_FOREST), "park" => ([112, 168, 92], 4, C_GRASS),
         "pitch" => ([112, 160, 108], 5, C_GRASS), "play" => ([196, 180, 146], 5, C_SAND), "parking" => ([140, 140, 146], 5, C_ASPH), "plaza" => ([196, 190, 178], 5, C_PAVE),
         "water" => ([76, 118, 150], 6, C_WATER),
+        "terrace" => ([196, 184, 160], 5, C_PAVE),
         _ => ([124, 156, 92], 0, C_GRASS),
     }
 }
@@ -957,6 +958,92 @@ pub fn build_tile(data: &TileData, key: TileKey, o: Origin) -> BuiltTile {
                 gx += sp;
             }
             gy += sp;
+        }
+    }
+
+
+    // ---- Terrassen / Außengastronomie
+    {
+        let wood = tcol([112, 84, 58], P_WOOD, 0.3);
+        let metal = tcol([48, 50, 54], P_METAL, 0.3);
+        let cloth_pal: [[u8; 3]; 5] = [[176, 40, 36], [226, 220, 200], [52, 96, 64], [38, 68, 120], [214, 168, 52]];
+        let mut tables: Vec<(V2, u64, bool)> = vec![];
+        let b_rings: Vec<Vec<V2>> = data.buildings.iter().filter(|b| !b.part).map(|b| b.poly.outer.iter().map(|p| loc(*p)).collect()).collect();
+        for p in &data.pois {
+            if !matches!(p.kind.as_str(), "restaurant" | "cafe" | "pub" | "bar" | "fast_food" | "ice_cream" | "biergarten") { continue; }
+            let l = loc(p.p);
+            let sd = hash((l[0].to_bits() as u64) << 32 | l[1].to_bits() as u64);
+            let chance = match p.kind.as_str() { "cafe" | "restaurant" | "ice_cream" | "biergarten" => 0.55, "bar" | "pub" => 0.4, _ => 0.15 };
+            let wanted = p.seating.unwrap_or(rnd(sd) < chance);
+            if !wanted { continue; }
+            // nächste Straße/Fußgängerzone
+            let mut best: Option<(f32, V2, f32, V2)> = None;
+            for lr in lroads.iter().filter(|lr| lr.s.rank >= 2 && !lr.r.bridge && !lr.r.tunnel) {
+                for sgm in lr.pts.windows(2) {
+                    let (a, b2) = (sgm[0], sgm[1]);
+                    let (dx, dz) = (b2[0] - a[0], b2[1] - a[1]);
+                    let l2 = (dx * dx + dz * dz).max(1e-6);
+                    let t = (((l[0] - a[0]) * dx + (l[1] - a[1]) * dz) / l2).clamp(0.0, 1.0);
+                    let q = [a[0] + t * dx, a[1] + t * dz];
+                    let d = (q[0] - l[0]).hypot(q[1] - l[1]);
+                    if best.is_none_or(|bb| d < bb.0) { best = Some((d, q, lr.s.w, [dx / l2.sqrt(), dz / l2.sqrt()])); }
+                }
+            }
+            let Some((d, q, w, tan)) = best else { continue };
+            if d > 30.0 || d < 1.0 { continue; }
+            let u = [(q[0] - l[0]) / d, (q[1] - l[1]) / d];
+            let off = (w / 2.0 + 2.3).min(d);
+            let c = [q[0] - u[0] * off, q[1] - u[1] * off];
+            let n = 2 + (hash(sd + 3) % 3) as usize;
+            for i in 0..n {
+                let k = i as f32 - (n as f32 - 1.0) / 2.0;
+                let tp = [c[0] + tan[0] * k * 2.0, c[1] + tan[1] * k * 2.0];
+                if b_rings.iter().any(|r| pip(tp, r)) { continue; }
+                tables.push((tp, sd.wrapping_add(i as u64 * 31), rnd(sd + 9 + i as u64) < 0.5));
+            }
+        }
+        for a in data.areas.iter().filter(|a| a.kind == "terrace") {
+            let ring: Vec<V2> = a.poly.outer.iter().map(|p| loc(*p)).collect();
+            let bb = ring.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |m, p| [m[0].min(p[0]), m[1].min(p[1]), m[2].max(p[0]), m[3].max(p[1])]);
+            let mut x = bb[0] + 1.2;
+            let mut cnt = 0;
+            while x < bb[2] && cnt < 90 {
+                let mut z = bb[1] + 1.2;
+                while z < bb[3] && cnt < 90 {
+                    if pip([x, z], &ring) { tables.push(([x, z], hash((x.to_bits() as u64) << 32 | z.to_bits() as u64), (cnt % 3) == 0)); cnt += 1; }
+                    z += 3.2;
+                }
+                x += 3.2;
+            }
+        }
+        if std::env::var("D3D_DEBUG").is_ok() { if let Some(t) = tables.first() { eprintln!("TERRASSE {} Tische, z.B. bei {:?} (Tile {},{})", tables.len(), t.0, key.x, key.y); } }
+        for (tp, sd, umbrella) in tables {
+            let y = h_loc(tp[0], tp[1]) + 0.12;
+            let base = [tp[0], y, tp[1]];
+            add_cyl(&mut plain, base, 0.035, 0.72, 5, metal);
+            add_cyl(&mut plain, [base[0], y + 0.72, base[2]], 0.38, 0.035, 10, wood);
+            add_cyl(&mut plain, base, 0.2, 0.02, 8, metal);
+            let k = 2 + (hash(sd + 5) % 3) as usize;
+            for i in 0..k {
+                let a = rnd(sd + 40 + i as u64) * 0.5 + i as f32 / k as f32 * std::f32::consts::TAU;
+                let cp = [tp[0] + a.cos() * 0.68, tp[1] + a.sin() * 0.68];
+                add_box(&mut plain, [cp[0], y, cp[1]], [0.04, 0.44, 0.04], 0.0, metal);
+                add_box(&mut plain, [cp[0], y + 0.44, cp[1]], [0.42, 0.04, 0.42], -a, wood);
+                let bp = [tp[0] + a.cos() * 0.86, tp[1] + a.sin() * 0.86];
+                add_box(&mut plain, [bp[0], y + 0.48, bp[1]], [0.04, 0.4, 0.42], -a, wood);
+            }
+            if umbrella {
+                add_cyl(&mut plain, [base[0], y, base[2]], 0.025, 2.4, 5, metal);
+                let cc = cloth_pal[(hash(sd + 7) % 5) as usize];
+                let cloth = tcol(cc, P_CARPAINT, 0.4);
+                let apex = [base[0], y + 2.75, base[2]];
+                for i in 0..8 {
+                    let (a0, a1) = (i as f32 / 8.0 * std::f32::consts::TAU, (i + 1) as f32 / 8.0 * std::f32::consts::TAU);
+                    let (p0, p1) = ([base[0] + a0.cos() * 1.35, y + 2.3, base[2] + a0.sin() * 1.35], [base[0] + a1.cos() * 1.35, y + 2.3, base[2] + a1.sin() * 1.35]);
+                    let am = (a0 + a1) / 2.0;
+                    plain.tri([p0, p1, apex], [[0.0; 2]; 3], [am.cos() * 0.5, 1.0, am.sin() * 0.5], cloth);
+                }
+            }
         }
     }
 
