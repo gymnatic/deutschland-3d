@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use tiny_skia::*;
 
 pub const TEX: u32 = 1024;
-const GRID: usize = 48;
+const GRID: usize = 96;
 type V2 = [f32; 2];
 
 // Oberflächenklassen (Boden-Textur-Klassenkarte -> Shader)
@@ -119,6 +119,14 @@ fn hash(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D049BB133111EB);
     x ^ (x >> 31)
+}
+fn vnoise(x: f32, y: f32) -> f32 {
+    let (ix, iy) = (x.floor(), y.floor());
+    let (fx, fy) = (x - ix, y - iy);
+    let (fx, fy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+    let h = |a: f32, b: f32| rnd(((a as i32 as u32 as u64) << 32) | (b as i32 as u32 as u64));
+    let (a, b2, c2, d) = (h(ix, iy), h(ix + 1.0, iy), h(ix, iy + 1.0), h(ix + 1.0, iy + 1.0));
+    (a * (1.0 - fx) + b2 * fx) * (1.0 - fy) + (c2 * (1.0 - fx) + d * fx) * fy
 }
 fn rnd(x: u64) -> f32 { (hash(x) >> 40) as f32 / (1u64 << 24) as f32 }
 fn lin(c: [u8; 3]) -> [f32; 4] {
@@ -383,20 +391,67 @@ pub fn build_tile(data: &TileData, key: TileKey, o: Origin) -> BuiltTile {
     let (c, k) = (key.center(), o.k);
     let b = key.bounds();
     let loc = |p: [f64; 2]| -> V2 { [((p[0] - c[0]) * k) as f32, (-(p[1] - c[1])) as f32 * k as f32] };
-    let h_loc = |x: f32, z: f32| dem::height(c[0] + x as f64 / k, c[1] - z as f64 / k);
+    let dem_h = |x: f32, z: f32| dem::height(c[0] + x as f64 / k, c[1] - z as f64 / k);
     let half = (TS * k / 2.0) as f32;
     let seed0 = (key.x as u64) * 73856093 ^ (key.y as u64) * 19349663;
 
-    // ---- Gelände
+    // ---- Gelände: feines Höhenraster aus DEM + Mikrorelief + Straßenkorridore
     let n = GRID;
     let w = n + 3;
     let step = 2.0 * half / n as f32;
+    let cell = |i: usize| -half + (i as f32 - 1.0) * step;
+    // Abstand (Rand der Fahrbahn) jeder Rasterzelle zur nächsten befahrbaren Straße
+    let mut edge = vec![f32::MAX; w * w];
+    for r in data.roads.iter().filter(|r| !r.bridge) {
+        let Some(st) = road_style(r) else { continue };
+        if st.w < 3.0 { continue; }
+        let pts: Vec<V2> = r.pts.iter().map(|p| loc(*p)).collect();
+        let reach = st.w / 2.0 + 8.0;
+        for sgm in pts.windows(2) {
+            let (a, b2) = (sgm[0], sgm[1]);
+            let (x0, x1, z0, z1) = (a[0].min(b2[0]) - reach, a[0].max(b2[0]) + reach, a[1].min(b2[1]) - reach, a[1].max(b2[1]) + reach);
+            if x1 < cell(0) || x0 > cell(w - 1) || z1 < cell(0) || z0 > cell(w - 1) { continue; }
+            let gi = |v: f32| (((v + half) / step + 1.0).floor().max(0.0) as usize).min(w - 1);
+            let (dx, dz) = (b2[0] - a[0], b2[1] - a[1]);
+            let l2 = (dx * dx + dz * dz).max(1e-6);
+            for j in gi(z0)..=gi(z1) {
+                for i in gi(x0)..=gi(x1) {
+                    let (px, pz) = (cell(i), cell(j));
+                    let t = (((px - a[0]) * dx + (pz - a[1]) * dz) / l2).clamp(0.0, 1.0);
+                    let d = (px - a[0] - t * dx).hypot(pz - a[1] - t * dz) - st.w / 2.0;
+                    let e = &mut edge[j * w + i];
+                    if d < *e { *e = d; }
+                }
+            }
+        }
+    }
+    let ss = |a: f32, b: f32, x: f32| { let t = ((x - a) / (b - a)).clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) };
     let mut hg = vec![0f32; w * w];
     for j in 0..w {
         for i in 0..w {
-            hg[j * w + i] = h_loc(-half + (i as f32 - 1.0) * step, -half + (j as f32 - 1.0) * step);
+            let (x, z) = (cell(i), cell(j));
+            let (wx, wz) = (c[0] + x as f64 / k, c[1] - z as f64 / k);
+            let base = dem_h(x, z);
+            // Mikrorelief (global positionsbasiert -> nahtlos über Kachelränder)
+            let micro = (vnoise(wx as f32 * 0.045, wz as f32 * 0.045) - 0.5) * 0.30 + (vnoise(wx as f32 * 0.17, wz as f32 * 0.17) - 0.5) * 0.10;
+            let e = edge[j * w + i];
+            let wt = if e < 0.5 { 1.0 } else { 1.0 - ss(0.5, 7.0, e) };
+            hg[j * w + i] = if wt > 0.0 {
+                let r = 18.0;
+                let smooth = (base + dem_h(x + r, z) + dem_h(x - r, z) + dem_h(x, z + r) + dem_h(x, z - r)) / 5.0;
+                let free = base + micro;
+                free + (smooth - free) * wt
+            } else { base + micro };
         }
     }
+    let h_loc = |x: f32, z: f32| -> f32 {
+        let (gx, gz) = ((x + half) / step + 1.0, (z + half) / step + 1.0);
+        if gx < 0.0 || gz < 0.0 || gx >= (w - 1) as f32 || gz >= (w - 1) as f32 { return dem_h(x, z); }
+        let (i, j) = (gx.floor() as usize, gz.floor() as usize);
+        let (fx, fz) = (gx - i as f32, gz - j as f32);
+        let g = |a: usize, b: usize| hg[b * w + a];
+        (g(i, j) * (1.0 - fx) + g(i + 1, j) * fx) * (1.0 - fz) + (g(i, j + 1) * (1.0 - fx) + g(i + 1, j + 1) * fx) * fz
+    };
     let hh = |i: usize, j: usize| hg[(j + 1) * w + i + 1];
     let mut ground = MeshBuf::default();
     for j in 0..=n {
@@ -441,9 +496,18 @@ pub fn build_tile(data: &TileData, key: TileKey, o: Origin) -> BuiltTile {
     for bl in data.buildings.iter().filter(|b| !b.part) {
         if let Some(p) = path_of(&[&bl.poly.outer], &to_px, true) { pt.fill(&p, [150, 146, 140], C_CONC, FillRule::Winding); }
     }
+    let water_rings: Vec<&Vec<[f64; 2]>> = data.areas.iter().filter(|a| a.kind == "water").map(|a| &a.poly.outer).collect();
     for l in &data.lines {
+        if let Some(w) = l.kind.strip_prefix("water:") {
+            // Gräben/Drainagen sind oft trocken oder verrohrt; Flüsse/Kanäle mit Uferpolygon nicht doppelt malen
+            if matches!(w, "ditch" | "drain") { continue; }
+            if !l.pts.is_empty() {
+                let mid = l.pts[l.pts.len() / 2];
+                if water_rings.iter().any(|r| point_in_ring(mid, r)) { continue; }
+            }
+        }
         let (col, wm, cl) = if let Some(w) = l.kind.strip_prefix("water:") {
-            ([76u8, 118, 150], l.width.unwrap_or(match w { "river" => 22.0, "canal" => 12.0, "stream" => 3.0, _ => 2.0 }), C_WATER)
+            ([76u8, 118, 150], l.width.unwrap_or(match w { "river" => 12.0, "canal" => 8.0, "stream" => 2.0, _ => 1.5 }).min(40.0), C_WATER)
         } else if l.kind == "rail:tram" { ([120, 116, 110], 2.6, C_PAVE) } else { ([112, 106, 100], 3.4, C_BALLAST) };
         if let Some(p) = path_of(&[&l.pts], &to_px, false) { pt.stroke(&p, col, Some(cl), &stroke(wm * pxm, None)); }
     }
@@ -980,29 +1044,6 @@ fn add_bench(m: &mut MeshBuf, base: [f32; 3], yaw: f32) {
 fn at_car_palette(seed: u64) -> [u8; 3] {
     [[236, 236, 232], [200, 202, 206], [28, 30, 34], [90, 94, 100], [40, 62, 110], [150, 30, 32], [120, 124, 130], [210, 206, 190], [30, 70, 60]][(hash(seed) % 9) as usize]
 }
-fn add_car(m: &mut MeshBuf, p: V2, y: f32, yaw: f32, seed: u64, cols: &mut Vec<Collider>) {
-    let (s, c) = yaw.sin_cos();
-    let col = at_car_palette(seed);
-    let paint = tcol(col, P_CARPAINT, rnd(seed));
-    let glass = tcol([24, 30, 38], P_GLASS, 0.2);
-    let tyre = tcol([22, 22, 24], P_RUBBER, 0.2);
-    let r = |x: f32, z: f32| [p[0] + x * c + z * s, p[1] - x * s + z * c];
-    let l = 0.95 + rnd(seed + 7) * 0.2;
-    let c0 = r(0.0, 0.0);
-    add_box(m, [c0[0], y + 0.28, c0[1]], [4.25 * l, 0.62, 1.8], yaw, paint);
-    let c1 = r(-0.25 * l, 0.0);
-    add_box(m, [c1[0], y + 0.9, c1[1]], [2.1 * l, 0.5, 1.62], yaw, glass);
-    let c2 = r(-0.2 * l, 0.0);
-    add_box(m, [c2[0], y + 1.4, c2[1]], [1.9 * l, 0.05, 1.5], yaw, paint);
-    for (x, z) in [(-1.3, -0.82), (-1.3, 0.82), (1.3, -0.82), (1.3, 0.82)] {
-        let w = r(x * l, z);
-        add_box(m, [w[0], y, w[1]], [0.66, 0.66, 0.22], yaw, tyre);
-    }
-    let (mut mn, mut mx) = ([f32::MAX; 2], [f32::MIN; 2]);
-    let ring: Vec<V2> = [(-2.1, -0.9), (2.1, -0.9), (2.1, 0.9), (-2.1, 0.9)].iter().map(|(x, z)| r(*x * l, *z)).collect();
-    for q in &ring { mn = [mn[0].min(q[0]), mn[1].min(q[1])]; mx = [mx[0].max(q[0]), mx[1].max(q[1])]; }
-    cols.push(Collider { min: mn, max: mx, ring });
-}
 fn add_puddle(m: &mut MeshBuf, c: V2, rx: f32, rz: f32, yaw: f32, thr: f32, seed: u64, h_loc: &impl Fn(f32, f32) -> f32) {
     let n = 12;
     let (s, co) = yaw.sin_cos();
@@ -1022,42 +1063,192 @@ fn add_puddle(m: &mut MeshBuf, c: V2, rx: f32, rz: f32, yaw: f32, thr: f32, seed
     let _ = first;
 }
 
-fn add_tree(m: &mut MeshBuf, base: [f32; 3], h: f32, r: f32, g: [u8; 3], trunk: bool, broad: bool) {
-    let col = tcol(g, P_FOLIAGE, (base[0] * 13.0 + base[2] * 7.0).abs());
-    let up = |y: f32| [base[0], base[1] + y, base[2]];
-    if trunk || broad {
-        let t = tcol([86, 66, 48], P_WOOD, 0.5);
-        add_cyl(m, base, 0.16, h * 0.42, 6, t);
-    }
-    if broad {
-        let (r1, r2) = (r * 1.5, r * 1.9);
-        let ring = |y: f32, rad: f32, i: usize| { let a = i as f32 / 7.0 * std::f32::consts::TAU; [base[0] + a.cos() * rad, base[1] + y, base[2] + a.sin() * rad] };
-        for i in 0..7 {
-            let am = (i as f32 + 0.5) / 7.0 * std::f32::consts::TAU;
-            let out = [am.cos(), 0.2, am.sin()];
-            let mid = [am.cos(), 0.6, am.sin()];
-            for (a, b, cc, dd, want) in [
-                (ring(h * 0.38, r1, i), ring(h * 0.38, r1, i + 1), ring(h * 0.62, r2, i + 1), ring(h * 0.62, r2, i), out),
-                (ring(h * 0.62, r2, i), ring(h * 0.62, r2, i + 1), ring(h * 0.88, r1 * 0.8, i + 1), ring(h * 0.88, r1 * 0.8, i), mid),
-            ] {
-                m.tri([a, b, cc], [[0.0; 2]; 3], want, col);
-                m.tri([a, cc, dd], [[0.0; 2]; 3], want, col);
-            }
-            m.tri([ring(h * 0.88, r1 * 0.8, i), ring(h * 0.88, r1 * 0.8, i + 1), up(h)], [[0.0; 2]; 3], [0.0, 1.0, 0.0], col);
-            m.tri([ring(h * 0.38, r1, i), ring(h * 0.38, r1, i + 1), up(h * 0.34)], [[0.0; 2]; 3], [0.0, -1.0, 0.0], col);
+// ---------------------------------------------------------------- organische Modelle
+fn nrm3(v: [f32; 3]) -> [f32; 3] {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
+    [v[0] / l, v[1] / l, v[2] / l]
+}
+fn shade(c: [f32; 4], f: f32) -> [f32; 4] { [c[0] * f, c[1] * f, c[2] * f, c[3]] }
+/// Glatt schattierter, verrauschter Ellipsoid (Baumkrone, Busch).
+fn add_blob(m: &mut MeshBuf, c: [f32; 3], r: [f32; 3], col: [f32; 4], seed: u64, lat: usize, lon: usize) {
+    let base = m.pos.len() as u32;
+    let amp = 0.2;
+    for i in 0..=lat {
+        let th = i as f32 / lat as f32 * std::f32::consts::PI;
+        let (sy, cy) = th.sin_cos();
+        for j in 0..lon {
+            let ph = j as f32 / lon as f32 * std::f32::consts::TAU;
+            let d = [sy * ph.cos(), cy, sy * ph.sin()];
+            let jit = if i == 0 || i == lat { 0.0 } else { rnd(seed.wrapping_add((i * 31 + j) as u64)) - 0.5 };
+            let k = 1.0 + amp * 2.0 * jit;
+            let p = [c[0] + d[0] * r[0] * k, c[1] + d[1] * r[1] * k, c[2] + d[2] * r[2] * k];
+            let n = nrm3([d[0] / r[0], d[1] / r[1], d[2] / r[2]]);
+            let f = 0.62 + 0.42 * (d[1] * 0.5 + 0.5) + 0.12 * jit;
+            m.vert(p, n, [0.0; 2], shade(col, f));
         }
+    }
+    for i in 0..lat {
+        for j in 0..lon {
+            let (a, b) = (base + (i * lon + j) as u32, base + (i * lon + (j + 1) % lon) as u32);
+            let (cc, d) = (a + lon as u32, b + lon as u32);
+            m.idx.extend_from_slice(&[a, cc, b, b, cc, d]);
+        }
+    }
+    // Windung zur Außennormalen korrigieren
+    let n = m.idx.len();
+    let start = n - lat * lon * 6;
+    for t in (start..n).step_by(3) {
+        let (i0, i1, i2) = (m.idx[t] as usize, m.idx[t + 1] as usize, m.idx[t + 2] as usize);
+        let nn = cross(sub(m.pos[i1], m.pos[i0]), sub(m.pos[i2], m.pos[i0]));
+        if dot(nn, m.nor[i0]) < 0.0 { m.idx.swap(t + 1, t + 2); }
+    }
+}
+/// Glatter Kegelstumpf (Stamm, Äste).
+fn add_frustum(m: &mut MeshBuf, base: [f32; 3], r0: f32, r1: f32, h: f32, sides: usize, col: [f32; 4]) {
+    let b = m.pos.len() as u32;
+    let slope = (r0 - r1) / h.max(0.01);
+    for k in 0..2 {
+        let (rad, y) = if k == 0 { (r0, 0.0) } else { (r1, h) };
+        for i in 0..sides {
+            let a = i as f32 / sides as f32 * std::f32::consts::TAU;
+            let n = nrm3([a.cos(), slope, a.sin()]);
+            m.vert([base[0] + a.cos() * rad, base[1] + y, base[2] + a.sin() * rad], n, [0.0; 2], shade(col, if k == 0 { 0.8 } else { 1.0 }));
+        }
+    }
+    for i in 0..sides {
+        let (a, bb) = (b + i as u32, b + ((i + 1) % sides) as u32);
+        m.idx.extend_from_slice(&[a, bb, a + sides as u32, bb, bb + sides as u32, a + sides as u32]);
+    }
+    let n = m.idx.len();
+    for t in ((n - sides * 6)..n).step_by(3) {
+        let (i0, i1, i2) = (m.idx[t] as usize, m.idx[t + 1] as usize, m.idx[t + 2] as usize);
+        let nn = cross(sub(m.pos[i1], m.pos[i0]), sub(m.pos[i2], m.pos[i0]));
+        if dot(nn, m.nor[i0]) < 0.0 { m.idx.swap(t + 1, t + 2); }
+    }
+}
+/// Nadelbaum: gestufte, zackige Etagen mit glatter Schattierung.
+fn add_conifer(m: &mut MeshBuf, base: [f32; 3], h: f32, r: f32, col: [f32; 4], seed: u64, tiers: usize) {
+    add_frustum(m, base, 0.2, 0.07, h * 0.3, 6, tcol([70, 54, 42], P_WOOD, 0.4));
+    let sides = 10;
+    for t in 0..tiers {
+        let f = t as f32 / tiers as f32;
+        let y0 = base[1] + h * (0.12 + 0.62 * f);
+        let y1 = y0 + h * (0.34 - 0.12 * f);
+        let rad = r * (1.0 - 0.8 * f);
+        let b = m.pos.len() as u32;
+        let slope = rad / (y1 - y0);
+        for i in 0..sides {
+            let a = i as f32 / sides as f32 * std::f32::consts::TAU + t as f32 * 0.5;
+            let spike = if i % 2 == 0 { 1.0 } else { 0.78 } * (0.9 + 0.2 * rnd(seed + (t * 17 + i) as u64));
+            m.vert([base[0] + a.cos() * rad * spike, y0 - 0.12 * h * (1.0 - spike) , base[2] + a.sin() * rad * spike], nrm3([a.cos(), slope * 0.9, a.sin()]), [0.0; 2], shade(col, 0.7 + 0.35 * (1.0 - f)));
+        }
+        let top = m.vert([base[0], y1, base[2]], [0.0, 1.0, 0.0], [0.0; 2], shade(col, 1.05));
+        for i in 0..sides {
+            m.idx.extend_from_slice(&[b + i as u32, b + ((i + 1) % sides) as u32, top]);
+        }
+        let n = m.idx.len();
+        for tt in ((n - sides * 3)..n).step_by(3) {
+            let (i0, i1, i2) = (m.idx[tt] as usize, m.idx[tt + 1] as usize, m.idx[tt + 2] as usize);
+            let nn = cross(sub(m.pos[i1], m.pos[i0]), sub(m.pos[i2], m.pos[i0]));
+            if dot(nn, m.nor[i0]) < 0.0 { m.idx.swap(tt + 1, tt + 2); }
+        }
+    }
+}
+
+fn add_tree(m: &mut MeshBuf, base: [f32; 3], h: f32, r: f32, g: [u8; 3], rich: bool, broad: bool) {
+    let seed = ((base[0] * 13.0 + base[2] * 7.0).abs() * 100.0) as u64 + 1;
+    let col = tcol(g, P_FOLIAGE, (seed % 1000) as f32 / 1000.0);
+    if !broad {
+        add_conifer(m, base, h, r * 0.95, col, seed, if rich { 5 } else { 3 });
         return;
     }
-    for (ring_y, rad, apex_y, shade) in [(h * 0.22, r, h * 0.66, 0.85f32), (h * 0.5, r * 0.72, h, 1.0)] {
-        let c = [col[0] * shade, col[1] * shade, col[2] * shade, col[3]];
-        for s in 0..6 {
-            let (a0, a1) = (s as f32 / 6.0 * std::f32::consts::TAU, (s + 1) as f32 / 6.0 * std::f32::consts::TAU);
-            let p0 = [base[0] + a0.cos() * rad, base[1] + ring_y, base[2] + a0.sin() * rad];
-            let p1 = [base[0] + a1.cos() * rad, base[1] + ring_y, base[2] + a1.sin() * rad];
-            let am = (a0 + a1) / 2.0;
-            m.tri([p0, p1, up(apex_y)], [[0.0; 2]; 3], [am.cos(), 0.6, am.sin()], c);
+    let wood = tcol([84, 66, 52], P_WOOD, 0.5);
+    let th = h * 0.5;
+    add_frustum(m, base, 0.26 + r * 0.03, 0.11, th, if rich { 8 } else { 5 }, wood);
+    let n = if rich { 7 } else { 3 };
+    let (lat, lon) = if rich { (5, 9) } else { (3, 6) };
+    let cy = base[1] + h * 0.66;
+    for i in 0..n {
+        let a = rnd(seed + i as u64 * 5) * std::f32::consts::TAU;
+        let d = if i == 0 { 0.0 } else { r * (0.45 + 0.5 * rnd(seed + 40 + i as u64)) };
+        let dy = if i == 0 { h * 0.14 } else { (rnd(seed + 80 + i as u64) - 0.35) * h * 0.26 };
+        let sz = if i == 0 { 1.15 } else { 0.7 + 0.35 * rnd(seed + 120 + i as u64) };
+        let c = [base[0] + a.cos() * d, cy + dy, base[2] + a.sin() * d];
+        let tint = 0.88 + 0.24 * rnd(seed + 160 + i as u64);
+        add_blob(m, c, [r * sz * 0.95, h * 0.27 * sz, r * sz * 0.95], shade(col, tint), seed + i as u64 * 977, lat, lon);
+    }
+}
+
+fn add_car(m: &mut MeshBuf, p: V2, y: f32, yaw: f32, seed: u64, cols: &mut Vec<Collider>) {
+    let (s, c) = yaw.sin_cos();
+    let col = at_car_palette(seed);
+    let paint = tcol(col, P_CARPAINT, rnd(seed));
+    let glass = tcol([18, 24, 32], P_GLASS, 0.2);
+    let dark = tcol([20, 20, 22], P_RUBBER, 0.2);
+    let l = 0.95 + rnd(seed + 7) * 0.2;
+    let r = |x: f32, z: f32, h: f32| [p[0] + x * l * c + z * s, y + h, p[1] - x * l * s + z * c];
+    // Querschnitte: x, y_unten, y_gürtel, y_dach, halbe Breite unten/Gürtel/Dach
+    let sec: [[f32; 7]; 9] = [
+        [2.12, 0.30, 0.56, 0.56, 0.72, 0.70, 0.60],
+        [1.86, 0.24, 0.70, 0.70, 0.86, 0.85, 0.78],
+        [1.2, 0.24, 0.82, 0.82, 0.90, 0.88, 0.80],
+        [0.6, 0.24, 0.88, 1.15, 0.90, 0.88, 0.76],
+        [0.1, 0.24, 0.92, 1.44, 0.90, 0.88, 0.70],
+        [-0.9, 0.24, 0.94, 1.45, 0.90, 0.88, 0.70],
+        [-1.35, 0.24, 0.94, 1.32, 0.90, 0.88, 0.72],
+        [-1.78, 0.24, 0.90, 0.94, 0.90, 0.86, 0.78],
+        [-2.12, 0.30, 0.86, 0.86, 0.82, 0.80, 0.70],
+    ];
+    let ring = |k: usize| -> [[f32; 3]; 6] {
+        let q = sec[k];
+        [r(q[0], -q[4], q[1]), r(q[0], -q[5], q[2]), r(q[0], -q[6], q[3]), r(q[0], q[6], q[3]), r(q[0], q[5], q[2]), r(q[0], q[4], q[1])]
+    };
+    let out = [s * 0.0 + c * 0.0, 1.0, 0.0];
+    let _ = out;
+    for k in 0..sec.len() - 1 {
+        let (a, b) = (ring(k), ring(k + 1));
+        let cabin = sec[k][3] > sec[k][2] + 0.15 && sec[k + 1][3] > sec[k + 1][2] + 0.1;
+        for i in 0..5 {
+            let colr = if (i == 1 || i == 3) && cabin { glass } else if i == 2 && cabin { paint } else { paint };
+            let side = match i { 0 => [-s, 0.0, -c], 1 => [-s, 0.5, -c], 2 => [0.0, 1.0, 0.0], 3 => [s, 0.5, c], _ => [s, 0.0, c] };
+            let side = [side[0], side[1], side[2]];
+            let want = if i < 2 { [-s, 0.3, -c] } else if i == 2 { [0.0, 1.0, 0.0] } else { [s, 0.3, c] };
+            let _ = side;
+            m.tri([a[i], b[i], b[i + 1]], [[0.0; 2]; 3], want, colr);
+            m.tri([a[i], b[i + 1], a[i + 1]], [[0.0; 2]; 3], want, colr);
         }
     }
+    // Front/Heck, Unterboden
+    for (k, sgn) in [(0usize, 1.0f32), (sec.len() - 1, -1.0)] {
+        let q = ring(k);
+        let want = [c * sgn, 0.0, -s * sgn];
+        let want = [want[0], 0.0, want[2]];
+        for i in 1..5 { m.tri([q[0], q[i], q[i + 1]], [[0.0; 2]; 3], want, if k == 0 { paint } else { paint }); }
+    }
+    let (f, b) = (ring(0), ring(sec.len() - 1));
+    m.quad([f[0], f[5], b[5], b[0]], [0.0, -1.0, 0.0], dark);
+    // Scheinwerfer / Rückleuchten
+    let lamp = tcol([235, 235, 220], P_GLASS, 0.9);
+    let tail = tcol([150, 14, 14], P_CARPAINT, 0.9);
+    for z in [-0.62f32, 0.62] {
+        let a = r(2.1, z, 0.58);
+        add_box(m, a, [0.16, 0.12, 0.3], yaw, lamp);
+        let b = r(-2.1, z, 0.66);
+        add_box(m, b, [0.14, 0.12, 0.34], yaw, tail);
+    }
+    // Räder mit Felgen
+    let tyre = tcol([22, 22, 24], P_RUBBER, 0.2);
+    let rim = tcol([170, 172, 176], P_CARPAINT, 0.1);
+    for (x, z) in [(-1.3, -0.88), (-1.3, 0.88), (1.35, -0.88), (1.35, 0.88)] {
+        let w = r(x, z, 0.0);
+        add_box(m, [w[0], y + 0.0, w[2]], [0.68, 0.68, 0.24], yaw, tyre);
+        let wo = r(x, z * 1.05, 0.0);
+        add_box(m, [wo[0], y + 0.12, wo[2]], [0.4, 0.44, 0.12], yaw, rim);
+    }
+    let (mut mn, mut mx) = ([f32::MAX; 2], [f32::MIN; 2]);
+    let ringc: Vec<V2> = [(-2.1, -0.9), (2.1, -0.9), (2.1, 0.9), (-2.1, 0.9)].iter().map(|(x, z)| { let q = r(*x, *z, 0.0); [q[0], q[2]] }).collect();
+    for q in &ringc { mn = [mn[0].min(q[0]), mn[1].min(q[1])]; mx = [mx[0].max(q[0]), mx[1].max(q[1])]; }
+    cols.push(Collider { min: mn, max: mx, ring: ringc });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1146,6 +1337,31 @@ fn add_building(
     };
     emit_walls(walls, &ring);
     for h in &holes { emit_walls(walls, h); }
+
+    // Sockel und Traufgesims als echte Geometrie (Reliefwirkung der Fassade)
+    if !b.part && area > 30.0 {
+        let trim_col = tcol([wall_col[0].saturating_sub(18), wall_col[1].saturating_sub(18), wall_col[2].saturating_sub(18)], P_MASONRY, seed01);
+        let cornice_col = tcol([(wall_col[0] as u16 + 14).min(255) as u8, (wall_col[1] as u16 + 14).min(255) as u8, (wall_col[2] as u16 + 14).min(255) as u8], P_MASONRY, seed01);
+        let industrial = matches!(kind, "industrial" | "warehouse" | "factory" | "manufacture" | "garage" | "garages" | "hangar" | "shed" | "roof" | "carport");
+        let n0 = ring.len();
+        for i in 0..n0 {
+            let (p, q) = (ring[i], ring[(i + 1) % n0]);
+            let (dx, dz) = (q[0] - p[0], q[1] - p[1]);
+            let len = dx.hypot(dz);
+            if len < 1.2 { continue; }
+            let nrm = [dz / len, 0.0, -dx / len];
+            let up = [0.0, 1.0, 0.0];
+            let mut band = |walls: &mut MeshBuf, ya: f32, yb: f32, out: f32, col: [f32; 4]| {
+                let o = [nrm[0] * out, nrm[2] * out];
+                let (a, bq) = ([p[0] + o[0], p[1] + o[1]], [q[0] + o[0], q[1] + o[1]]);
+                walls.quad([[a[0], ya, a[1]], [bq[0], ya, bq[1]], [bq[0], yb, bq[1]], [a[0], yb, a[1]]], nrm, col);
+                walls.quad([[a[0], yb, a[1]], [bq[0], yb, bq[1]], [q[0], yb, q[1]], [p[0], yb, p[1]]], up, col);
+                walls.quad([[p[0], ya, p[1]], [q[0], ya, q[1]], [bq[0], ya, bq[1]], [a[0], ya, a[1]]], [0.0, -1.0, 0.0], col);
+            };
+            if b.min_h < 0.5 && wall_h > 3.0 { band(plain, ymin - 0.1, ymin + 0.65, 0.07, trim_col); }
+            if !industrial && wall_h > 4.8 && len > 2.0 { band(plain, y1 - 0.38, y1, 0.2, cornice_col); }
+        }
+    }
 
     let up = [0.0, 1.0, 0.0];
     let z0 = [0.0f32; 2];

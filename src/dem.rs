@@ -88,6 +88,7 @@ pub fn height(mx: f64, my: f64) -> f32 {
     let v = (MERC / 2.0 - my) / MERC * n - 0.5;
     let (iu, iv) = (u.floor(), v.floor());
     let (fu, fv) = ((u - iu) as f32, (v - iv) as f32);
+    let (fu, fv) = (fu * fu * (3.0 - 2.0 * fu), fv * fv * (3.0 - 2.0 * fv));
     let s = store().read().unwrap();
     let (a, b, c, d) = (px(&s, iu as i64, iv as i64), px(&s, iu as i64 + 1, iv as i64), px(&s, iu as i64, iv as i64 + 1), px(&s, iu as i64 + 1, iv as i64 + 1));
     let fallback = [a, b, c, d].iter().copied().find(|v| !v.is_nan()).unwrap_or(0.0);

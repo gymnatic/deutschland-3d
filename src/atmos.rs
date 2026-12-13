@@ -184,6 +184,8 @@ fn lerp3(a: Vec3, b: Vec3, t: f32) -> Vec3 { a + (b - a) * t }
 
 // ------------------------------------------------------------------ Komponenten
 #[derive(Component)] pub struct CloudPlane;
+#[derive(Component)]
+struct FarGround;
 #[derive(Component)] pub struct PrecipMesh(bool);
 #[derive(Component)] pub struct StreetLight(pub usize);
 #[derive(Resource)] pub struct CloudMat(pub Handle<CloudMaterial>);
@@ -233,6 +235,10 @@ fn setup_atmos(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut clo
     for flip in [false, true] {
         commands.spawn((Mesh3d(plane.clone()), MeshMaterial3d(ch.clone()), Transform::from_xyz(0.0, 1900.0, 0.0).with_rotation(if flip { Quat::from_rotation_x(std::f32::consts::PI) } else { Quat::IDENTITY }), NotShadowCaster, NoFrustumCulling, CloudPlane));
     }
+    // Ferner Boden: verhindert das dunkle "Meer" unterhalb des Horizonts hinter den geladenen Kacheln
+    let far_m = mats.add(StandardMaterial { unlit: true, base_color: Color::srgb(0.42, 0.47, 0.38), cull_mode: None, ..default() });
+    let ring = meshes.add(Mesh::from(Annulus::new(1.0, 200.0)));
+    commands.spawn((Mesh3d(ring), MeshMaterial3d(far_m), Transform::from_xyz(0.0, -50.0, 0.0).with_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)), NotShadowCaster, NoFrustumCulling, FarGround));
     commands.insert_resource(PuddleMat(puddles.add(PuddleMaterial { p: PuddleParams { a: Vec4::ZERO, horizon: Vec4::ONE, zenith: Vec4::ONE } })));
     // Niederschlags-Meshes (werden jedes Frame neu gefüllt)
     for rain in [true, false] {
@@ -394,8 +400,9 @@ fn apply_materials(weather: Res<Weather>, sky: Res<SkyState>, mut mats: ResMut<A
     }
 }
 
-fn follow_camera(cam: Query<&Transform, With<PlayerCam>>, mut clouds: Query<&mut Transform, (With<CloudPlane>, Without<PlayerCam>)>) {
+fn follow_camera(cam: Query<&Transform, With<PlayerCam>>, mut clouds: Query<&mut Transform, (With<CloudPlane>, Without<PlayerCam>)>, mut far: Query<&mut Transform, (With<FarGround>, Without<PlayerCam>, Without<CloudPlane>)>, tiles: Res<crate::Tiles>, origin: Res<crate::geo::Origin>) {
     let Ok(c) = cam.single() else { return };
+    for mut t in &mut far { let m = origin.to_merc(c.translation.x, c.translation.z); let gy = crate::dem::height(m[0], m[1]) - 30.0; t.translation = Vec3::new(c.translation.x, gy.min(c.translation.y - 3.0), c.translation.z); let r = crate::tile_far(tiles.radius) * 0.9; t.scale = Vec3::new(r, r, 1.0); }
     for mut t in &mut clouds { t.translation.x = c.translation.x; t.translation.z = c.translation.z; }
 }
 

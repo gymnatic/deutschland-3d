@@ -77,12 +77,12 @@ fn surf_ground(cls: i32, p: vec2<f32>, fp: f32, t: f32) -> Surf {
         a += step(0.965, h21(floor(p * 95.0))) * 0.30 * lw(fp, 95.0);
         a *= 0.9 + 0.2 * vn(p * 0.45);
         let cr = abs(vn(p * 1.9 + vn(p * 0.7) * 2.0) - 0.5);
-        let crack = (1.0 - smoothstep(0.0, 0.02, cr)) * smoothstep(0.52, 0.66, vn(p * 0.23 + 7.0));
-        a *= 1.0 - 0.5 * crack;
+        let crack = (1.0 - smoothstep(0.0, 0.006, cr)) * smoothstep(0.62, 0.72, vn(p * 0.23 + 7.0)) * lw(fp, 5.0);
+        a *= 1.0 - 0.3 * crack;
         // Flickstellen
         let repair = smoothstep(0.62, 0.64, vn(p * 0.35 + 31.0));
         a *= 1.0 - 0.13 * repair;
-        s.col = vec3<f32>(a); s.h = (g2 - 0.5) * 0.006 * lw(fp, 170.0) - crack * 0.02; s.rough = 0.93 - 0.12 * repair;
+        s.col = vec3<f32>(a); s.h = (g2 - 0.5) * 0.006 * lw(fp, 170.0) - crack * 0.004; s.rough = 0.93 - 0.12 * repair;
     } else if (cls == 2) { // Gehwegplatten
         let sz = 0.35;
         let c = floor(p / sz); let f = fract(p / sz);

@@ -230,7 +230,7 @@ fn area_kind(el: &Value) -> Option<&'static str> {
     let t = |k| tag(el, k).unwrap_or("");
     let (nat, lu, le) = (t("natural"), t("landuse"), t("leisure"));
     Some(match (nat, lu, le) {
-        ("water", _, _) | (_, "reservoir", _) | (_, "basin", _) => "water",
+        ("water", _, _) | (_, "reservoir", _) => "water",
         ("wood", _, _) | (_, "forest", _) => "forest",
         ("scrub", _, _) | ("heath", _, _) => "scrub",
         ("wetland", _, _) => "wetland",
